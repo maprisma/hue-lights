@@ -41,7 +41,7 @@ A native Linux desktop & panel app (Rust/libcosmic) for **multi-brand local smar
 
 ## Architecture & Privacy
 
-All local device traffic goes through `scripts/hue-lights.py` + `scripts/hue_providers.py` (Python 3 standard library only): JSON commands on stdin, JSON snapshots on stdout over live CLIP v2 SSE with REST/UDP/HTTP local LAN protocols, pinned HTTPS (SHA-256 fingerprint + CN == bridge ID for Philips Hue) on your LAN only.
+All local device traffic goes through `scripts/hue-lights.py` + `scripts/hue_providers.py` (Python 3 standard library only): JSON commands on stdin, JSON snapshots on stdout over live CLIP v2 SSE with REST/UDP/HTTP local LAN protocols, pinned HTTPS (SHA-256 fingerprint + CN == bridge ID, with Signify Hue Root CA verification on firmware certificate rotation) on your LAN only.
 
 - Bridge & provider credentials stay in `~/.config/hue-lights/` (`0600`) and never reach the UI process.
 - Floorplan layouts (`floorplan.json` + optional copied `floorplan_bg.<ext>`), custom themes, rules, and local schedules live in `~/.config/hue-lights/` (`0600`).

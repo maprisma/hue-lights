@@ -360,5 +360,200 @@ class TextTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2)
 
 
+def make_ca_and_leaf(directory, cn, name="leaf"):
+    """Generate a throwaway X.509 v3 Root CA (once per directory) and a leaf cert signed by it."""
+    ca_key = os.path.join(directory, "ca.key")
+    ca_cert = os.path.join(directory, "ca.pem")
+    if not os.path.exists(ca_cert):
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "2", "-subj", "/C=NL/O=Test Hue/CN=test-root-bridge",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,digitalSignature,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
+            "-addext", "authorityKeyIdentifier=keyid:always,issuer",
+            "-keyout", ca_key, "-out", ca_cert,
+        ], check=True, capture_output=True)
+    leaf_key = os.path.join(directory, name + ".key")
+    leaf_csr = os.path.join(directory, name + ".csr")
+    leaf_cert = os.path.join(directory, name + ".pem")
+    leaf_ext = os.path.join(directory, name + ".ext")
+    with open(leaf_ext, "w", encoding="ascii") as fh:
+        fh.write(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
+            f"subjectAltName=DNS:{cn}\n"
+        )
+    subprocess.run([
+        "openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-subj", "/C=NL/O=Test Hue/CN=" + cn,
+        "-keyout", leaf_key, "-out", leaf_csr,
+    ], check=True, capture_output=True)
+    subprocess.run([
+        "openssl", "x509", "-req", "-in", leaf_csr, "-CA", ca_cert, "-CAkey", ca_key,
+        "-CAcreateserial", "-days", "2", "-extfile", leaf_ext, "-out", leaf_cert,
+    ], check=True, capture_output=True)
+    with open(ca_cert, "r", encoding="ascii") as fh:
+        ca_pem = fh.read()
+    with open(leaf_cert, "r", encoding="ascii") as fh:
+        leaf_der = ssl.PEM_cert_to_DER_cert(fh.read())
+    return ca_pem, leaf_cert, leaf_key, hue.fingerprint(leaf_der)
+
+
+class CertRotationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.bridge_id = "C42996FFFEC9B46D"
+        cls.other_id = "001788FFFE112233"
+        cls.ca_pem, cls.leaf_cert, cls.leaf_key, cls.leaf_fp = make_ca_and_leaf(
+            cls.dir, cls.bridge_id, "rotated"
+        )
+        _, cls.wrong_cn_cert, cls.wrong_cn_key, _ = make_ca_and_leaf(
+            cls.dir, cls.other_id, "other_bridge"
+        )
+        cls.rogue_cert = os.path.join(cls.dir, "rogue.pem")
+        cls.rogue_key = os.path.join(cls.dir, "rogue.key")
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=" + cls.bridge_id, "-keyout", cls.rogue_key, "-out", cls.rogue_cert,
+        ], check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir)
+
+    def test_bundled_hue_root_ca_only_trusts_signify_roots(self):
+        ctx = hue._make_hue_ca_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(ctx.cert_store_stats(), {"x509": 2, "crl": 0, "x509_ca": 2})
+
+    def test_rotated_ca_signed_leaf_accepted_and_returns_new_fingerprint(self):
+        def reply(conn, stop):
+            body = b'{"data":[]}'
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+
+        server = FakeBridge(self.leaf_cert, self.leaf_key, reply)
+        try:
+            old_pin = {"fingerprint": "0" * 64, "bridge_id": self.bridge_id}
+            status, data, peer = hue.https_request(
+                "127.0.0.1", "GET", "/clip/v2/resource",
+                headers={"hue-application-key": "testkey"},
+                pin=old_pin, timeout=2.0, port=server.port, ca_pem=self.ca_pem,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(data, {"data": []})
+            self.assertEqual(peer, (self.leaf_fp, self.bridge_id))
+        finally:
+            server.close()
+
+    def test_rotated_ca_signed_leaf_with_wrong_bridge_id_rejected(self):
+        received = []
+
+        def capture(conn, stop):
+            received.append(True)
+            normal(conn, stop)
+
+        server = FakeBridge(self.wrong_cn_cert, self.wrong_cn_key, capture)
+        try:
+            old_pin = {"fingerprint": "0" * 64, "bridge_id": self.bridge_id}
+            with self.assertRaises(hue.PinError):
+                hue.https_request(
+                    "127.0.0.1", "GET", "/clip/v2/resource",
+                    headers={"hue-application-key": "secret"},
+                    pin=old_pin, timeout=2.0, port=server.port, ca_pem=self.ca_pem,
+                )
+            self.assertEqual(received, [])
+        finally:
+            server.close()
+
+    def test_untrusted_self_signed_leaf_with_same_bridge_id_rejected(self):
+        received = []
+
+        def capture(conn, stop):
+            received.append(True)
+            normal(conn, stop)
+
+        server = FakeBridge(self.rogue_cert, self.rogue_key, capture)
+        try:
+            old_pin = {"fingerprint": "0" * 64, "bridge_id": self.bridge_id}
+            with self.assertRaises(hue.PinError):
+                hue.https_request(
+                    "127.0.0.1", "GET", "/clip/v2/resource",
+                    headers={"hue-application-key": "secret"},
+                    pin=old_pin, timeout=2.0, port=server.port, ca_pem=self.ca_pem,
+                )
+            self.assertEqual(received, [])
+        finally:
+            server.close()
+
+    def test_sse_stream_accepts_rotated_ca_signed_leaf(self):
+        def sse_reply(conn, stop):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: []\n\n")
+
+        server = FakeBridge(self.leaf_cert, self.leaf_key, sse_reply)
+        try:
+            old_pin = {"fingerprint": "0" * 64, "bridge_id": self.bridge_id}
+            conn, resp, sock = hue.open_sse_stream(
+                "127.0.0.1", "testkey", old_pin, timeout=2.0, port=server.port, ca_pem=self.ca_pem,
+            )
+            try:
+                self.assertEqual(resp.status, 200)
+            finally:
+                resp.close()
+                conn.close()
+                if sock is not None:
+                    sock.close()
+        finally:
+            server.close()
+
+    def test_api_persists_rotated_fingerprint_only_for_same_bridge(self):
+        cfg_dir = tempfile.mkdtemp()
+        old_paths = (hue.CONFIG_DIR, hue.CONFIG_PATH)
+        old_req = hue.https_request
+        try:
+            hue.CONFIG_DIR = os.path.join(cfg_dir, "hue-lights")
+            hue.CONFIG_PATH = os.path.join(hue.CONFIG_DIR, "config.json")
+            old_fp = "a" * 64
+            new_fp = "b" * 64
+            cfg = {
+                "ip": "192.168.178.106",
+                "bridge_id": self.bridge_id,
+                "fingerprint": old_fp,
+                "app_key": "valid_app_key_1234",
+                "name": "Hue Bridge Pro",
+                "model": "BSB003",
+            }
+            hue.save_config(cfg)
+            h = hue.Hue.__new__(hue.Hue)
+            h.lock = threading.RLock()
+            h.config = dict(cfg)
+            h.conn_generation = 7
+            h.sse_wake = threading.Event()
+            hue.https_request = lambda ip, method, path, body=None, headers=None, pin=None, **kw: (
+                200, {"data": []}, (new_fp, self.bridge_id)
+            )
+            res = h.api("GET", "/clip/v2/resource", config=dict(cfg))
+            self.assertEqual(res, {"data": []})
+            self.assertEqual(h.config["fingerprint"], new_fp)
+            self.assertEqual(h.conn_generation, 7)
+            self.assertTrue(h.sse_wake.is_set())
+            self.assertEqual(hue.load_config()["fingerprint"], new_fp)
+
+            # Must not overwrite after unpair/re-pair
+            h.config = None
+            h.sse_wake.clear()
+            h._update_bridge_fingerprint(cfg, "c" * 64)
+            self.assertIsNone(h.config)
+            self.assertEqual(hue.load_config()["fingerprint"], new_fp)
+        finally:
+            hue.https_request = old_req
+            hue.CONFIG_DIR, hue.CONFIG_PATH = old_paths
+            shutil.rmtree(cfg_dir)
+
+
 if __name__ == "__main__":
     unittest.main()

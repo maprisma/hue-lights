@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Philips Hue bridge helper for the Hue Lights GNOME Shell extension.
+"""Philips Hue bridge helper for Maprisma Lights.
 
 Long-running process: reads one JSON command per line on stdin and prints one
 JSON snapshot per line on stdout. Talks to the bridge's local CLIP v2 API over
-HTTPS only. The bridge certificate is self-signed by Philips, so it is pinned
-(SHA-256 fingerprint + CN == bridge id) when pairing and checked on every
-connection afterwards. The application key lives in
-$XDG_CONFIG_HOME/hue-lights/config.json (~/.config/hue-lights, mode 0600) and
-never leaves this process.
+HTTPS only. The bridge certificate is pinned (SHA-256 fingerprint + CN == bridge
+id) when pairing and checked on every connection afterwards; when a Hue Bridge
+v2 or Pro rotates its leaf certificate (e.g. on firmware updates), the new cert
+is accepted only if it validates strictly against Signify's official Philips Hue
+Root CA bundle for the same bridge ID, and the saved fingerprint is updated.
+The application key lives in $XDG_CONFIG_HOME/hue-lights/config.json
+(~/.config/hue-lights, mode 0600) and never leaves this process.
 """
 
 import atexit
@@ -4381,45 +4383,177 @@ class BridgeError(Exception):
     """The bridge answered with CLIP "errors": a fixed message, never the bridge's own text."""
 
 
-def https_request(ip, method, path, body=None, headers=None, pin=None, timeout=HTTP_TIMEOUT, port=None):
-    """One HTTPS request to the bridge. Returns (status, parsed_json, (fingerprint, cn)).
+# Official Signify / Philips Hue Bridge Root CA bundle (CLIP v2 HTTPS spec):
+# 1. C=NL, O=Philips Hue, CN=root-bridge (2017-2038) — Hue Bridge v2 & Pro
+# 2. C=NL, O=Signify Hue, CN=Hue Root CA 01 (2025-2050) — next-gen Signify root
+HUE_ROOT_CA_PEM = (
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIICMjCCAdigAwIBAgIUO7FSLbaxikuXAljzVaurLXWmFw4wCgYIKoZIzj0EAwIw\n"
+    "OTELMAkGA1UEBhMCTkwxFDASBgNVBAoMC1BoaWxpcHMgSHVlMRQwEgYDVQQDDAty\n"
+    "b290LWJyaWRnZTAiGA8yMDE3MDEwMTAwMDAwMFoYDzIwMzgwMTE5MDMxNDA3WjA5\n"
+    "MQswCQYDVQQGEwJOTDEUMBIGA1UECgwLUGhpbGlwcyBIdWUxFDASBgNVBAMMC3Jv\n"
+    "b3QtYnJpZGdlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjNw2tx2AplOf9x86\n"
+    "aTdvEcL1FU65QDxziKvBpW9XXSIcibAeQiKxegpq8Exbr9v6LBnYbna2VcaK0G22\n"
+    "jOKkTqOBuTCBtjAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNV\n"
+    "HQ4EFgQUZ2ONTFrDT6o8ItRnKfqWKnHFGmQwdAYDVR0jBG0wa4AUZ2ONTFrDT6o8\n"
+    "ItRnKfqWKnHFGmShPaQ7MDkxCzAJBgNVBAYTAk5MMRQwEgYDVQQKDAtQaGlsaXBz\n"
+    "IEh1ZTEUMBIGA1UEAwwLcm9vdC1icmlkZ2WCFDuxUi22sYpLlwJY81Wrqy11phcO\n"
+    "MAoGCCqGSM49BAMCA0gAMEUCIEBYYEOsa07TH7E5MJnGw557lVkORgit2Rm1h3B2\n"
+    "sFgDAiEA1Fj/C3AN5psFMjo0//mrQebo0eKd3aWRx+pQY08mk48=\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBzDCCAXOgAwIBAgICEAAwCgYIKoZIzj0EAwIwPDELMAkGA1UEBhMCTkwxFDAS\n"
+    "BgNVBAoMC1NpZ25pZnkgSHVlMRcwFQYDVQQDDA5IdWUgUm9vdCBDQSAwMTAgFw0y\n"
+    "NTAyMjUwMDAwMDBaGA8yMDUwMTIzMTIzNTk1OVowPDELMAkGA1UEBhMCTkwxFDAS\n"
+    "BgNVBAoMC1NpZ25pZnkgSHVlMRcwFQYDVQQDDA5IdWUgUm9vdCBDQSAwMTBZMBMG\n"
+    "ByqGSM49AgEGCCqGSM49AwEHA0IABFfOO0jfSAUXGQ9kjEDzyBrcMQ3ItyA5krE+\n"
+    "cyvb1Y3xFti7KlAad8UOnAx0FBLn7HZrlmIwm1QnX0fK3LPM13mjYzBhMB0GA1Ud\n"
+    "DgQWBBTF1pSpsCASX/z0VHLigxU2CAaqoTAfBgNVHSMEGDAWgBTF1pSpsCASX/z0\n"
+    "VHLigxU2CAaqoTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggq\n"
+    "hkjOPQQDAgNHADBEAiAk7duT+IHbOGO4UUuGLAEpyYejGZK9Z7V9oSfnvuQ5BQIg\n"
+    "IYSgwwxHXm73/JgcU9lAM6c8Bmu3UE3kBIUwBs1qXFw=\n"
+    "-----END CERTIFICATE-----\n"
+)
 
-    With `pin`, the peer certificate must match pin["fingerprint"] and have
-    CN == pin["bridge_id"], otherwise PinError is raised before anything is sent.
+
+def _make_hue_ca_context(ca_pem=None):
+    """SSLContext trusting ONLY Signify's official Philips Hue Root CAs (never system CAs)."""
+    ctx = ssl.create_default_context(cadata=ca_pem or HUE_ROOT_CA_PEM)
+    ctx.check_hostname = False  # Bridge ID is checked explicitly against peer CN
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def _connect_bridge_tls(ip, port, pin, timeout, deadline, connected, active_conn, expired,
+                        ca_pem=None, timeout_msg="bridge reply timed out"):
+    """Connect an HTTPSConnection to the Hue Bridge and verify its certificate.
+
+    Returns (conn, sock, peer) where peer == (sha256_hex, cn_upper).
+    - Without `pin`: connects with CERT_NONE (pairing discovery) and returns peer.
+    - With `pin`:
+      1. Requires peer CN == pin["bridge_id"] (when bridge_id is set).
+      2. Fast path: peer SHA-256 matches pin["fingerprint"].
+      3. Rotation path: if the leaf fingerprint changed while CN still matches
+         pin["bridge_id"] (Hue Bridge v2/Pro firmware cert rotation), closes the
+         unverified socket and reconnects with CERT_REQUIRED against HUE_ROOT_CA_PEM
+         under the same overall deadline so OpenSSL verifies the chain, signature,
+         validity, and CA constraints. The returned connection IS that verified socket.
+      4. Otherwise raises PinError before any HTTP bytes are transmitted.
     """
-    port = port or BRIDGE_PORT
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE  # self-signed Philips cert; pinned below instead
+    ctx.verify_mode = ssl.CERT_NONE  # verified via pin or HUE_ROOT_CA_PEM below
     conn = http.client.HTTPSConnection(ip, port, timeout=timeout, context=ctx)
+    active_conn[0] = conn
+    sock = None
+    try:
+        conn.connect()
+        sock = conn.sock
+        if sock is not None:
+            connected.append(sock)
+        if expired.is_set():
+            raise OSError(timeout_msg)
+        der = (sock.getpeercert(binary_form=True) if sock is not None else None) or b""
+        peer = (fingerprint(der), cert_common_name(der).upper())
+        if pin is None:
+            return conn, sock, peer
+        bridge_id = str(pin.get("bridge_id") or "").upper()
+        if bridge_id and peer[1] != bridge_id:
+            raise PinError("bridge certificate changed")
+        if peer[0] == pin.get("fingerprint"):
+            return conn, sock, peer
+        if not bridge_id or peer[1] != bridge_id:
+            raise PinError("bridge certificate changed")
+    except BaseException:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        raise
+
+    # Close the unverified socket before reconnecting with strict Hue Root CA verification.
+    try:
+        conn.close()
+    except OSError:
+        pass
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if expired.is_set():
+        raise OSError(timeout_msg)
+
+    remaining = max(0.05, deadline - time.monotonic())
+    ca_conn = http.client.HTTPSConnection(ip, port, timeout=remaining, context=_make_hue_ca_context(ca_pem))
+    active_conn[0] = ca_conn
+    try:
+        try:
+            ca_conn.connect()
+        except ssl.SSLError as exc:
+            if expired.is_set():
+                raise OSError(timeout_msg) from exc
+            raise PinError("bridge certificate changed") from exc
+        ca_sock = ca_conn.sock
+        if ca_sock is not None:
+            connected.append(ca_sock)
+        if expired.is_set():
+            raise OSError(timeout_msg)
+        ca_der = (ca_sock.getpeercert(binary_form=True) if ca_sock is not None else None) or b""
+        if not ca_der:
+            raise PinError("bridge certificate changed")
+        ca_peer = (fingerprint(ca_der), cert_common_name(ca_der).upper())
+        if ca_peer[1] != bridge_id:
+            raise PinError("bridge certificate changed")
+        return ca_conn, ca_sock, ca_peer
+    except BaseException:
+        try:
+            ca_conn.close()
+        except OSError:
+            pass
+        raise
+
+
+def https_request(ip, method, path, body=None, headers=None, pin=None, timeout=HTTP_TIMEOUT, port=None, ca_pem=None):
+    """One HTTPS request to the bridge. Returns (status, parsed_json, (fingerprint, cn)).
+
+    With `pin`, the peer certificate must have CN == pin["bridge_id"] and either
+    match pin["fingerprint"] or validate strictly against Signify's Hue Root CA;
+    otherwise PinError is raised before anything is sent.
+    """
+    port = port or BRIDGE_PORT
+    deadline = time.monotonic() + timeout
     # One overall deadline: a responder that drips headers or body byte by byte is
     # cut off when the timer shuts the socket down, not just per recv(). The socket is
     # kept here because a "Connection: close" reply takes it away from conn.sock.
     expired = threading.Event()
     connected = []
+    active_conn = [None]
+    conn = None
     resp = None
 
     def cut():
         expired.set()
-        sock = connected[0] if connected else conn.sock
-        if sock is not None:
+        for s in list(connected):
+            if s is not None:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        c = active_conn[0]
+        if c is not None and c.sock is not None:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
+                c.sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
     watchdog = threading.Timer(timeout, cut)
     watchdog.daemon = True
     watchdog.start()
     try:
-        conn.connect()
-        connected.append(conn.sock)
-        if expired.is_set():
-            raise OSError("bridge reply timed out")
-        der = conn.sock.getpeercert(binary_form=True) or b""
-        peer = (fingerprint(der), cert_common_name(der).upper())
-        if pin is not None:
-            if peer[0] != pin.get("fingerprint") or (pin.get("bridge_id") and peer[1] != pin["bridge_id"]):
-                raise PinError("bridge certificate changed")
+        conn, _, peer = _connect_bridge_tls(
+            ip, port, pin, timeout, deadline, connected, active_conn, expired,
+            ca_pem=ca_pem, timeout_msg="bridge reply timed out",
+        )
         data = json.dumps(body).encode() if body is not None else None
         hdrs = {"Accept": "application/json"}
         if data is not None:
@@ -4453,34 +4587,43 @@ def https_request(ip, method, path, body=None, headers=None, pin=None, timeout=H
         watchdog.cancel()
         if resp is not None:
             resp.close()
-        conn.close()
+        if conn is not None:
+            conn.close()
         for sock in connected:
-            sock.close()
+            if sock is not None:
+                sock.close()
 
 
-def open_sse_stream(ip, app_key, pin, timeout=HTTP_TIMEOUT, read_timeout=SSE_READ_TIMEOUT, port=None):
+def open_sse_stream(ip, app_key, pin, timeout=HTTP_TIMEOUT, read_timeout=SSE_READ_TIMEOUT, port=None, ca_pem=None):
     """Open a pinned-TLS GET /eventstream/clip/v2 connection. Returns (conn, resp, sock).
 
-    Enforces a single overall `timeout` deadline across connect, TLS handshake, cert pin check,
+    Enforces a single overall `timeout` deadline across connect, TLS handshake, cert pin/CA check,
     request write, and response header parsing so a dripping server cannot stall the SSE thread.
     Raises PinError on certificate mismatch, PermissionError on 401/403, or OSError on failure.
     """
+    if pin is None:
+        raise PinError("bridge certificate changed")
     port = port or BRIDGE_PORT
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    conn = http.client.HTTPSConnection(ip, port, timeout=timeout, context=ctx)
+    deadline = time.monotonic() + timeout
+    conn = None
     resp = None
     sock = None
     expired = threading.Event()
     connected = []
+    active_conn = [None]
 
     def cut():
         expired.set()
-        s = connected[0] if connected else conn.sock
-        if s is not None:
+        for s in list(connected):
+            if s is not None:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        c = active_conn[0]
+        if c is not None and c.sock is not None:
             try:
-                s.shutdown(socket.SHUT_RDWR)
+                c.sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
 
@@ -4488,15 +4631,10 @@ def open_sse_stream(ip, app_key, pin, timeout=HTTP_TIMEOUT, read_timeout=SSE_REA
     watchdog.daemon = True
     watchdog.start()
     try:
-        conn.connect()
-        sock = conn.sock
-        connected.append(sock)
-        if expired.is_set():
-            raise OSError("eventstream handshake timed out")
-        der = sock.getpeercert(binary_form=True) or b""
-        peer = (fingerprint(der), cert_common_name(der).upper())
-        if pin is None or peer[0] != pin.get("fingerprint") or (pin.get("bridge_id") and peer[1] != pin["bridge_id"]):
-            raise PinError("bridge certificate changed")
+        conn, sock, _ = _connect_bridge_tls(
+            ip, port, pin, timeout, deadline, connected, active_conn, expired,
+            ca_pem=ca_pem, timeout_msg="eventstream handshake timed out",
+        )
         conn.request("GET", "/eventstream/clip/v2", headers={
             "Accept": "text/event-stream",
             "hue-application-key": app_key,
@@ -4519,10 +4657,17 @@ def open_sse_stream(ip, app_key, pin, timeout=HTTP_TIMEOUT, read_timeout=SSE_REA
                 resp.close()
             except OSError:
                 pass
-        try:
-            conn.close()
-        except OSError:
-            pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for s in connected:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
         if sock is not None:
             try:
                 sock.close()
@@ -5316,11 +5461,38 @@ class Hue:
         """Only resources the panel can show, and at most MAX_PENDING queued (lock held)."""
         return self.known(kind, rid) and ((kind, rid) in self.pending or len(self.pending) < MAX_PENDING)
 
+    def _update_bridge_fingerprint(self, config, new_fp):
+        """Persist a CA-verified rotated bridge leaf certificate fingerprint without resetting the connection."""
+        if not isinstance(new_fp, str) or not re.fullmatch(r"[0-9a-f]{64}", new_fp):
+            return
+        updated = False
+        with self.lock:
+            cur = self.config
+            if (not cur
+                    or cur.get("bridge_id") != config.get("bridge_id")
+                    or cur.get("app_key") != config.get("app_key")
+                    or cur.get("ip") != config.get("ip")
+                    or cur.get("fingerprint") == new_fp):
+                return
+            next_cfg = dict(cur, fingerprint=new_fp)
+            try:
+                save_config(next_cfg)
+            except OSError:
+                pass
+            self.config = next_cfg
+            updated = True
+        if updated:
+            self.sse_wake.set()
+
     def api(self, method, path, body=None, config=None):
         config = config if config is not None else self.connection()[0]
         pin = {"fingerprint": config.get("fingerprint"), "bridge_id": config.get("bridge_id", "")}
-        status, data, _ = https_request(config["ip"], method, path, body,
-                                        {"hue-application-key": config["app_key"]}, pin=pin)
+        status, data, peer = https_request(config["ip"], method, path, body,
+                                           {"hue-application-key": config["app_key"]}, pin=pin)
+        if (isinstance(peer, tuple) and len(peer) >= 2
+                and isinstance(peer[0], str) and peer[0] != config.get("fingerprint")
+                and peer[1] == config.get("bridge_id")):
+            self._update_bridge_fingerprint(config, peer[0])
         if status in (401, 403):
             raise PermissionError("bridge rejected the app key")
         if status >= 400:
