@@ -9,7 +9,7 @@
 // in ~/.config/hue-lights/config.json and never reaches this process.
 
 use maprisma_hue_lights::i18n::{read_pref, tr, trf, write_pref};
-use maprisma_kit::{AppInfo, corners, look, shot, window_size};
+use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size};
 mod floorplan;
 mod help;
 mod model;
@@ -71,6 +71,57 @@ impl WindowControl {
 
 // The installed desktop entry for this Wayland app ID supplies the window icon.
 const APP_ID: &str = "io.github.ubruckhaus.CosmicMaprismaHueLights";
+const UPDATE_APP_TRAY: update::UpdateApp = update::UpdateApp::new(
+    "hue",
+    Some("maprisma/hue-lights"),
+    "Maprisma-Lights",
+    env!("CARGO_PKG_VERSION"),
+)
+.with_catalog_id("hue")
+.with_tray(true);
+const UPDATE_APP_WINDOW: update::UpdateApp = update::UpdateApp::new(
+    "hue",
+    Some("maprisma/hue-lights"),
+    "Maprisma-Lights",
+    env!("CARGO_PKG_VERSION"),
+)
+.with_catalog_id("hue")
+.with_tray(false);
+
+const fn update_app_for(window_mode: bool) -> &'static update::UpdateApp {
+    if window_mode { &UPDATE_APP_WINDOW } else { &UPDATE_APP_TRAY }
+}
+
+struct UpdateState {
+    status: update::Status,
+    prefs: update::Prefs,
+    labels: update_ui::UpdateLabels,
+    menu_open: bool,
+    busy: bool,
+    progress: Option<update::Progress>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            status: update::Status {
+                current: env!("CARGO_PKG_VERSION").into(),
+                latest: None,
+                skipped: None,
+                compat: update::Compat::default(),
+                mode: update::InstallMode::Unknown,
+                checked_at: None,
+                action: update::Action::None,
+                error: None,
+            },
+            prefs: update::Prefs::default(),
+            labels: update_ui::UpdateLabels::default(),
+            menu_open: false,
+            busy: false,
+            progress: None,
+        }
+    }
+}
 const WINDOW_APP_ID: &str = "io.github.ubruckhaus.CosmicMaprismaHueLights.Window";
 static AUTOSIZE_ID: LazyLock<Id> = LazyLock::new(|| Id::new("hue-lights-autosize"));
 static NOTE_ID: LazyLock<Id> = LazyLock::new(Id::unique);
@@ -730,6 +781,7 @@ struct HueLights<const WINDOW_MODE: bool = false> {
     cached_theme: Option<cosmic::Theme>,
     look_refreshing: bool,
     pending_sync_count: usize,
+    updater: UpdateState,
 }
 
 #[derive(Debug, Clone)]
@@ -863,6 +915,7 @@ enum Message {
     AskAiSubmit,
     AskAiExample(String),
     AskAiClear,
+    Update(update_ui::UpdateMsg),
     HelpTick,
     ToggleLanguage,
     ToggleCorners,
@@ -2153,6 +2206,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
         self.panel_icon_open = false;
         self.font_scale_open = false;
         self.schedule_mode_open = false;
+        self.updater.menu_open = false;
     }
 
     fn any_settings_menu_open(&self) -> bool {
@@ -2162,6 +2216,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             || self.panel_icon_open
             || self.font_scale_open
             || self.schedule_mode_open
+            || self.updater.menu_open
     }
 
     fn any_drawer_open(&self) -> bool {
@@ -2245,6 +2300,14 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                 text::body(tr("Ask AI")),
                 cosmic::widget::tooltip::Position::Bottom,
             ));
+        }
+        if let Some(badge) = update_ui::header_button(
+            &self.updater.status,
+            self.updater.menu_open,
+            &self.updater.labels,
+            Message::Update,
+        ) {
+            header = header.push(badge);
         }
         // Help and Settings at the header's right end, as in Maprisma Launcher.
         header = header.push(cosmic::widget::tooltip(
@@ -4132,6 +4195,21 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
 
     fn details(&self) -> Element<'_, Message> {
         let mut content = column![self.header()].spacing(12);
+        if self.updater.menu_open {
+            content = content.push(update_ui::header_menu(
+                &self.updater.status,
+                self.updater.busy,
+                &self.updater.labels,
+                Message::Update,
+            ));
+        }
+        if let Some(ref progress) = self.updater.progress {
+            content = content.push(update_ui::progress_view(
+                progress,
+                &self.updater.labels,
+                Message::Update,
+            ));
+        }
         let error = s(&self.stats, "error");
         if !error.is_empty() {
             content = content.push(
@@ -4416,6 +4494,21 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             page = page.push(divider::horizontal::default());
         }
         page = page.push(padded_control(self.extra_devices_section(false)));
+        page = page.push(divider::horizontal::default());
+        page = page.push(padded_control(update_ui::settings_section(
+            &self.updater.status,
+            &self.updater.prefs,
+            self.updater.busy,
+            &self.updater.labels,
+            Message::Update,
+        )));
+        if let Some(ref progress) = self.updater.progress {
+            page = page.push(padded_control(update_ui::progress_view(
+                progress,
+                &self.updater.labels,
+                Message::Update,
+            )));
+        }
 
         if self.language_error { page = page.push(padded_control(error_text(tr("Could not save language setting.")))); }
         if self.setting_error { page = page.push(padded_control(error_text(tr("Could not save the setting.")))); }
@@ -4699,7 +4792,14 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
         app.rebuild_cached_theme();
         // The desktop's or skin's theme for the whole window (title bar too), see look.rs.
         let theme = app.apply_window_theme();
-        (app, Task::batch([title, theme]))
+        let uapp = update_app_for(window_mode);
+        app.updater.status = update::load_status(uapp);
+        app.updater.prefs = update::prefs(uapp);
+        let update_check = Task::perform(update_ui::check_if_due(uapp, false), |res| match res {
+            Some(status) => cosmic::Action::App(Message::Update(update_ui::UpdateMsg::CheckFinished(status))),
+            None => cosmic::Action::None,
+        });
+        (app, Task::batch([title, theme, update_check]))
     }
 
     /// COSMIC's colours or light/dark mode changed: a window with its own corners (a custom
@@ -5876,6 +5976,100 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                 }
                 if added_any {
                     self.provider_draft = None;
+                }
+            }
+            Message::Update(msg) => {
+                let uapp = update_app_for(self.window_mode);
+                match msg {
+                    update_ui::UpdateMsg::ToggleMenu => {
+                        self.updater.menu_open = !self.updater.menu_open;
+                    }
+                    update_ui::UpdateMsg::Check => {
+                        if !self.updater.busy {
+                            self.updater.busy = true;
+                            self.updater.progress = Some(update::Progress::Checking);
+                            return Task::perform(update_ui::check_if_due(uapp, true), move |res| {
+                                let status = res.unwrap_or_else(|| update::load_status(uapp));
+                                cosmic::Action::App(Message::Update(update_ui::UpdateMsg::CheckFinished(status)))
+                            });
+                        }
+                    }
+                    update_ui::UpdateMsg::UpdateNow => {
+                        if !self.updater.busy {
+                            self.updater.busy = true;
+                            self.updater.menu_open = false;
+                            self.updater.progress = Some(update::Progress::Downloading { got: 0, total: None });
+                            return update_ui::run_update_task(uapp, |m| cosmic::Action::App(Message::Update(m)));
+                        }
+                    }
+                    update_ui::UpdateMsg::UpdateViaSettings => {
+                        self.updater.menu_open = false;
+                        if let Err(err) = update::launch_settings_update(uapp.id) {
+                            self.updater.progress = Some(update::Progress::Failed(err.to_string()));
+                        }
+                    }
+                    update_ui::UpdateMsg::OpenReleaseNotes => {
+                        self.updater.menu_open = false;
+                        let url = self
+                            .updater
+                            .status
+                            .latest
+                            .as_ref()
+                            .map(|r| r.release_url.clone())
+                            .or_else(|| uapp.validated_repo().map(|r| format!("https://github.com/{r}/releases")));
+                        if let Some(url) = url
+                            && let Err(err) = update::open_url(&url)
+                        {
+                            self.updater.progress = Some(update::Progress::Failed(err.to_string()));
+                        }
+                    }
+                    update_ui::UpdateMsg::OpenSettings => {
+                        self.updater.menu_open = false;
+                        self.settings_open = true;
+                        self.help_open = false;
+                        self.help_selected = None;
+                        self.ask_ai_open = false;
+                        self.close_settings_menus();
+                        self.close_pickers();
+                    }
+                    update_ui::UpdateMsg::SetSchedule(schedule) => {
+                        self.updater.prefs.schedule = schedule;
+                        let _ = update::set_prefs(uapp, self.updater.prefs);
+                    }
+                    update_ui::UpdateMsg::SetCompat(on) => {
+                        self.updater.prefs.compat = on;
+                        let _ = update::set_prefs(uapp, self.updater.prefs);
+                    }
+                    update_ui::UpdateMsg::CheckFinished(status) => {
+                        self.updater.status = status;
+                        self.updater.busy = false;
+                        if matches!(self.updater.progress, Some(update::Progress::Checking)) {
+                            self.updater.progress = None;
+                        }
+                    }
+                    update_ui::UpdateMsg::Progress(progress) => {
+                        self.updater.progress = Some(progress);
+                    }
+                    update_ui::UpdateMsg::UpdateFinished(res) => {
+                        self.updater.busy = false;
+                        match res {
+                            Ok(restart) => {
+                                self.updater.progress = Some(update::Progress::Restarting);
+                                if let Err(err) = update::relaunch(&restart) {
+                                    self.updater.progress = Some(update::Progress::Failed(err.to_string()));
+                                } else {
+                                    self.save_size(true);
+                                    return cosmic::iced::exit();
+                                }
+                            }
+                            Err(reason) => {
+                                self.updater.progress = Some(update::Progress::Failed(reason));
+                            }
+                        }
+                    }
+                    update_ui::UpdateMsg::DismissError => {
+                        self.updater.progress = None;
+                    }
                 }
             }
         }
