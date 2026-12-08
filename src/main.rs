@@ -149,6 +149,26 @@ async fn close_running_window(bus: &str) {
     }
 }
 
+/// Toggles the resizable standalone `--window` instance from the COSMIC panel icon.
+fn toggle_window() {
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|p| p.exists())
+        .or_else(|| std::env::args_os().next().map(std::path::PathBuf::from));
+    let Some(exe) = exe else { return };
+    if let Ok(mut child) = std::process::Command::new(exe)
+        .arg("--window")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn main() -> cosmic::iced::Result {
     if std::env::args().any(|arg| arg == "--mcp") {
         if let Some(script) = maprisma_hue_lights::mcp_script_path() {
@@ -175,7 +195,7 @@ fn main() -> cosmic::iced::Result {
         };
         cosmic::app::run::<HueLights<true>>(cosmic::app::Settings::default().default_font(look::default_font())
             .size({ let (width, height) = window_start_size(); cosmic::iced::Size::new(width, height) })
-            .resizable(Some(8.0)).exit_on_close(true).is_daemon(false), true)
+            .resizable(Some(8.0)).transparent(false).exit_on_close(true).is_daemon(false), true)
     } else {
         look::keep_fonts();
         cosmic::applet::run::<HueLights>(false)
@@ -4993,31 +5013,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                     self.send(json!({"cmd": "closed"}));
                     return Task::batch([self.popup_closed(), destroy_popup(popup)]);
                 }
-                self.send(json!({"cmd": "open"}));
-                let focus = if matches!(self.shot, shot::Phase::Note { .. }) {
-                    cosmic::widget::text_input::focus(NOTE_ID.clone())
-                } else {
-                    Task::none()
-                };
-                return Task::batch([cosmic::surface::surface_task(cosmic::surface::action::app_popup(
-                    |_| Default::default(),
-                    |app: &mut Self| {
-                        let id = window::Id::unique();
-                        app.popup = Some(id);
-                        let mut settings =
-                            app.core.applet.get_popup_settings(app.core.main_window_id().unwrap(), id, None, None, None);
-                        let Rectangle { x, y, width, height } = app.rectangle;
-                        settings.positioner.anchor_rect = Rectangle::<i32> {
-                            x: x.max(1.0) as i32,
-                            y: y.max(1.0) as i32,
-                            width: width.max(1.0) as i32,
-                            height: height.max(1.0) as i32,
-                        };
-                        settings.positioner.size = None;
-                        settings
-                    },
-                    None,
-                )), focus]);
+                toggle_window();
             }
             Message::SelectTab(tab) => {
                 self.tab = tab;
