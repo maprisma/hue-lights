@@ -3266,6 +3266,7 @@ dependencies = [
 name = "maprisma-hue-lights"
 version = "0.5.3"
 dependencies = [
+ "futures-util",
  "libc",
  "libcosmic",
  "maprisma-kit",

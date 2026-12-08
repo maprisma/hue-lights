@@ -1,4 +1,5 @@
 mod model;
+mod watch;
 use maprisma_kit::present;
 use maprisma_hue_lights::{ICON, TITLE, WINDOW_BUS, icon_for, script_path, summary};
 use model::Action;
@@ -313,6 +314,13 @@ async fn execute(connection: &Connection, action: Action) {
         }
     }
 }
+/// The interface settings file the window writes (same place as i18n's).
+fn config_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("maprisma-hue-lights/config.json")
+}
 async fn monitor(state: Shared, connection: Connection) {
     loop {
         if let Some(script) = script_path() {
@@ -355,7 +363,7 @@ async fn monitor(state: Shared, connection: Connection) {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(State {
         stats: serde_json::Value::Null,
@@ -392,54 +400,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Ok(());
     }
-    // Checking the unique owner also handles Plasma starting after us and watcher restarts.
-    let watcher_connection = connection.clone();
-    tokio::spawn(async move {
-        let mut registered = String::new();
-        loop {
-            let dbus = zbus::fdo::DBusProxy::new(&watcher_connection).await;
-            let owner = match dbus {
-                Ok(p) => p
-                    .get_name_owner("org.kde.StatusNotifierWatcher".try_into().unwrap())
-                    .await
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            };
-            if owner.is_empty() {
-                registered.clear();
-            } else if owner != registered {
-                if let Ok(proxy) = zbus::Proxy::new(
-                    &watcher_connection,
-                    owner.as_str(),
-                    "/StatusNotifierWatcher",
-                    "org.kde.StatusNotifierWatcher",
-                )
-                .await
-                {
-                    if proxy
-                        .call::<_, _, ()>(
-                            "RegisterStatusNotifierItem",
-                            &("io.github.ubruckhaus.CosmicMaprismaHueLights.Tray",),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        registered = owner;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+    // Registers now and again whenever a StatusNotifierWatcher appears (Plasma starting after
+    // us, panel or shell restarts), driven by NameOwnerChanged instead of polling.
+    tokio::spawn(watch::keep_registered(connection.clone(), "io.github.ubruckhaus.CosmicMaprismaHueLights.Tray"));
     let monitor_task = tokio::spawn(monitor(state.clone(), connection.clone()));
     let mut language = maprisma_hue_lights::i18n::setting();
+    // config.json is read again only after it changed (a stat per second). i18n caches it, so
+    // a language chosen in the window's Settings needs this reload to reach the tray.
+    let mut config = watch::FileStamp::new(config_path());
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let action = tokio::select! {
             action = rx.recv() => match action { Some(a) => a, None => break },
             _ = refresh.tick() => {
+                if !config.changed() {
+                    continue;
+                }
+                maprisma_hue_lights::i18n::reload_prefs();
                 let current = maprisma_hue_lights::i18n::setting();
                 if current != language {
                     language = current;
@@ -460,6 +438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some((code, _)) = maprisma_hue_lights::i18n::choices().get(i) {
                 if maprisma_hue_lights::i18n::save(code).is_ok() {
                     language = code.clone();
+                    config.changed(); // our own write: already applied
                     let mut s = state.lock().await;
                     s.menu = model::menu();
                     s.revision += 1;
