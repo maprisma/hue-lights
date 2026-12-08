@@ -1,4 +1,5 @@
 //! Bundled gettext-style catalogs. UI preferences are separate from bridge credentials.
+use crate::stamp::{Stamp, stamp};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -6,11 +7,13 @@ use std::{
 };
 pub const LANGUAGES: [(&str, &str); 8] = [("en", "English"), ("de", "Deutsch"), ("fr", "Français"), ("es", "Español"), ("it", "Italiano"), ("pt", "Português"), ("nl", "Nederlands"), ("pl", "Polski")];
 static CATALOGS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("../translations/bundled.json")).expect("bundled catalogs"));
-static CONFIG_CACHE: RwLock<Option<(PathBuf, Value)>> = RwLock::new(None);
+/// Path, stat stamp (when it was read) and parsed config.json.
+static CONFIG_CACHE: RwLock<Option<(PathBuf, Stamp, Value)>> = RwLock::new(None);
 static SYSTEM_LANG: LazyLock<&'static str> = LazyLock::new(system);
 #[cfg(test)]
 std::thread_local! {
     static TEST_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static DISK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 pub fn system_language(values: [&str; 3]) -> &'static str {
     let first = values.into_iter().find(|v| !v.is_empty()).unwrap_or("");
@@ -30,33 +33,47 @@ fn path() -> PathBuf {
         .join("maprisma-hue-lights/config.json")
 }
 fn read_disk(p: &Path) -> Value {
+    #[cfg(test)]
+    DISK_READS.with(|reads| reads.set(reads.get() + 1));
     std::fs::read(p)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .filter(Value::is_object)
         .unwrap_or(Value::Null)
 }
-/// Reads config.json once from disk and updates the in-memory preference cache.
+/// Updates the in-memory preference cache from config.json; the file is read and parsed only
+/// when its stamp (device, inode, size, mtime ns) changed since it was last read.
 pub fn reload_prefs() {
     let p = path();
+    let now = stamp(&p);
+    {
+        let guard = CONFIG_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, seen, _)) = guard.as_ref()
+            && *cached_path == p
+            && *seen == now
+        {
+            return;
+        }
+    }
     let val = read_disk(&p);
     let mut guard = CONFIG_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((p, val));
+    *guard = Some((p, now, val));
 }
 fn with_cached_config<T>(f: impl FnOnce(&Value) -> T) -> T {
     let p = path();
     {
         let guard = CONFIG_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_path, val)) = guard.as_ref()
+        if let Some((cached_path, _, val)) = guard.as_ref()
             && *cached_path == p
         {
             return f(val);
         }
     }
+    let now = stamp(&p);
     let val = read_disk(&p);
     let out = f(&val);
     let mut guard = CONFIG_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((p, val));
+    *guard = Some((p, now, val));
     out
 }
 fn active_code() -> &'static str {
@@ -97,8 +114,9 @@ pub fn write_pref(key: &str, value: Option<Value>) -> std::io::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temp, serde_json::to_vec_pretty(&config)?)?;
     std::fs::rename(temp, &path)?;
+    let now = stamp(&path);
     let mut guard = CONFIG_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((path, config));
+    *guard = Some((path, now, config));
     Ok(())
 }
 pub fn translate(code: &str, key: &str) -> String {
@@ -220,9 +238,19 @@ mod tests {
         assert_eq!(setting(), "fr");
         assert_eq!(read_pref("corners"), Some(serde_json::json!("square")));
 
+        // reload_prefs() on every snapshot reads the file only after it changed.
+        let reads = DISK_READS.with(|r| r.get());
+        reload_prefs();
+        reload_prefs();
+        assert_eq!(DISK_READS.with(|r| r.get()), reads, "unchanged config.json not read again");
+        std::fs::write(&cfg, r#"{"language":"it"}"#).unwrap();
+        reload_prefs();
+        assert_eq!(DISK_READS.with(|r| r.get()), reads + 1);
+        assert_eq!(setting(), "it");
+
         // Removing a pref updates cache immediately while keeping other keys.
         write_pref("corners", None).unwrap();
         assert_eq!(read_pref("corners"), None);
-        assert_eq!(setting(), "fr");
+        assert_eq!(setting(), "it");
     }
 }

@@ -1,4 +1,5 @@
 pub mod i18n;
+pub mod stamp;
 use i18n::{tr, trf};
 use serde_json::Value;
 use std::path::PathBuf;

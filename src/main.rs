@@ -799,7 +799,6 @@ struct HueLights<const WINDOW_MODE: bool = false> {
     font_scale_open: bool,
     schedule_mode_open: bool,
     cached_theme: Option<cosmic::Theme>,
-    look_refreshing: bool,
     pending_sync_count: usize,
     updater: UpdateState,
 }
@@ -978,17 +977,6 @@ fn off_thread<T: Send + 'static>(
     Task::perform(receiver, move |result| {
         cosmic::Action::App(done(result.unwrap_or_else(|_| Err("the file could not be written".into()))))
     })
-}
-
-fn off_thread_value<T: Default + Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-    done: fn(T) -> Message,
-) -> Task<Message> {
-    let (sender, receiver) = cosmic::iced::futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(work());
-    });
-    Task::perform(receiver, move |result| cosmic::Action::App(done(result.unwrap_or_default())))
 }
 
 // Settings from config.json.
@@ -4971,12 +4959,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                 }
                 let restyle = theme_changed || font_changed;
                 // The desktop's colours and corners (Maprisma Theme can change them any time), off the UI thread.
-                let refresh_look = if !self.look_refreshing && look::is_refresh_due() {
-                    self.look_refreshing = true;
-                    off_thread_value(look::refresh, Message::LookRefreshed)
-                } else {
-                    Task::none()
-                };
+                let refresh_look = look::refresh_task(Message::LookRefreshed);
                 let theme_task = if restyle && self.window_mode {
                     self.apply_window_theme()
                 } else {
@@ -4985,7 +4968,6 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                 return Task::batch([theme_task, refresh_look]);
             }
             Message::LookRefreshed(changed) => {
-                self.look_refreshing = false;
                 if changed {
                     self.rebuild_cached_theme();
                     return self.apply_window_theme();
