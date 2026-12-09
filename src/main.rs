@@ -9,7 +9,7 @@
 // in ~/.config/hue-lights/config.json and never reaches this process.
 
 use maprisma_hue_lights::i18n::{read_pref, tr, trf, write_pref};
-use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size};
+use maprisma_kit::{AppInfo, corners, look, shot, skin, update, update_ui, window_size};
 mod floorplan;
 mod help;
 mod model;
@@ -21,7 +21,7 @@ use model::{
     ASK_AI_KEY, COLOR_PRESETS, CONFIRM_ALL_ON_KEY, DAYS_ORDER, EXCLUDE_ALL_ON_KEY, FAVORITES_KEY, FONT_SCALES,
     FONT_SCALE_KEY, Favorite, FloorplanBox, FloorplanFloor, FloorplanLamp, FloorplanPoint, FloorplanSensor,
     FloorplanStamp, PANEL_ICONS, PANEL_ICON_KEY, PLANNED_LIGHT_PRESETS, PlannedLight, RoomFilter,
-    RuleDraft, SCHEDULE_MODES, SCHEDULE_MODE_KEY, SHOW_COUNT_KEY, SKINS, SKIN_KEY, SYNTH_BANDS, SYNTH_MODES,
+    RuleDraft, SCHEDULE_MODES, SCHEDULE_MODE_KEY, SHOW_COUNT_KEY, SYNTH_BANDS, SYNTH_MODES,
     SYNTH_PALETTES, SYNTH_SOURCES, ScheduleDraft, Tab, TargetOption, ThemeDraft, WARMTH_PRESETS, all_rule_triggers,
     all_targets, belongs_to_rule, clamp_mirek, cmd_entertainment_sync, cmd_floorplan_bg_clear, cmd_floorplan_bg_set,
     cmd_floorplan_bg_update, cmd_floorplan_save, cmd_floorplan_sync_all, cmd_floorplan_sync_rooms,
@@ -29,10 +29,10 @@ use model::{
     cmd_scene_create, cmd_sensor_toggle, day_short_toggle, default_trigger_state, effect_label, extract_bridge_lights,
     favorites_to_value, font_scale_factor, font_scale_label, format_unix_ts, has_active_schedule, is_favorite,
     is_light_or_room_trigger, kelvin_to_hex, lamp_icon_svg, motion_aware_eligible_rooms, normalize_font_scale,
-    normalize_lamp_icon, normalize_panel_icon, normalize_schedule_mode, normalize_skin, panel_icon_glyph,
+    normalize_lamp_icon, normalize_panel_icon, normalize_schedule_mode, panel_icon_glyph,
     panel_icon_label, panel_icon_svg, parse_favorites, parse_floorplan, parse_motion_areas, parse_sensors,
     parse_string_set, resolve_name, room_matches_filter, schedule_action_summary, schedule_mode_label,
-    schedule_trigger_summary, should_show_motion_aware_hint, skin_label, skin_style, sorted_exclude_list,
+    schedule_trigger_summary, should_show_motion_aware_hint, sorted_exclude_list,
     string_set_to_value, synth_band_label, synth_mode_label, synth_palette_label, synth_palette_swatch,
     synth_source_label, synth_target_lights, toggle_favorite, trigger_state_label, trigger_state_options,
 };
@@ -415,23 +415,14 @@ fn tinted_svg(c: Color) -> theme::Svg {
 
 // The lit bulb/icon: skin accent if active, else the theme accent.
 fn lit_svg_for(skin: &str) -> theme::Svg {
-    let custom = skin_style(skin).map(|st| st.accent);
+    let custom = skin::style(skin).map(|st| st.accent);
     theme::Svg::custom(move |theme: &cosmic::Theme| iced_svg::Style {
         color: Some(custom.unwrap_or_else(|| theme.cosmic().accent_color().into())),
     })
 }
 
-fn active_theme(skin: &str, corners_choice: &str) -> Option<cosmic::Theme> {
-    if let Some(st) = skin_style(skin) {
-        let radius = corners::radius(corners_choice, corners::desktop_radius());
-        Some(look::theme_from(&st.palette(), Some(radius)))
-    } else {
-        corners::theme(corners_choice)
-    }
-}
-
 fn card(tint: Option<Color>, skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let base = Color::from(theme.cosmic().on_bg_color());
         let (bg, border, width) = match (tint, skin_st) {
@@ -448,22 +439,6 @@ fn card(tint: Option<Color>, skin: &str) -> theme::Container<'static> {
     })
 }
 
-fn sub_card(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
-    theme::Container::custom(move |theme: &cosmic::Theme| {
-        let base = Color::from(theme.cosmic().on_bg_color());
-        let (bg, border) = match skin_st {
-            Some(st) => (with_alpha(st.bg_tint, 0.22), with_alpha(st.border_tint, 0.40)),
-            None => (with_alpha(base, 0.04), with_alpha(base, 0.12)),
-        };
-        iced_container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: corners::now().small.into(), width: 1.0, color: border },
-            ..Default::default()
-        }
-    })
-}
-
 fn badge(tint: Option<Color>) -> theme::Container<'static> {
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let bg = tint.unwrap_or_else(|| with_alpha(Color::from(theme.cosmic().on_bg_color()), 0.1));
@@ -472,22 +447,6 @@ fn badge(tint: Option<Color>) -> theme::Container<'static> {
             border: Border { radius: corners::now().small.into(), ..Default::default() },
             ..Default::default()
         }
-    })
-}
-
-fn pill_style(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
-    theme::Container::custom(move |theme: &cosmic::Theme| match skin_st {
-        Some(st) => iced_container::Style {
-            background: Some(Background::Color(with_alpha(st.accent, 0.24))),
-            border: Border { radius: corners::now().pill.into(), width: 1.0, color: with_alpha(st.border_tint, 0.48) },
-            ..Default::default()
-        },
-        None => iced_container::Style {
-            background: Some(Background::Color(with_alpha(Color::from(theme.cosmic().on_bg_color()), 0.12))),
-            border: Border { radius: corners::now().pill.into(), ..Default::default() },
-            ..Default::default()
-        },
     })
 }
 
@@ -547,7 +506,7 @@ fn meter_bar<'a>(label: String, value: f64, fill: Color) -> Element<'a, Message>
 }
 
 fn segmented_bar_style(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let base = Color::from(theme.cosmic().on_bg_color());
         let (bg, border, width) = match skin_st {
@@ -579,7 +538,7 @@ fn swatch_sized<'a>(c: Option<Color>, reachable: bool, size: f32) -> Element<'a,
 }
 
 fn mini_badge<'a>(label: String, skin: &str) -> Element<'a, Message> {
-    container(dim(label)).padding([1, 6]).class(pill_style(skin)).into()
+    container(dim(label)).padding([1, 6]).class(skin::pill(skin)).into()
 }
 
 fn bulb(on: bool) -> icon::Handle {
@@ -1001,7 +960,7 @@ fn schedule_mode_setting() -> String {
 }
 
 fn skin_setting() -> String {
-    normalize_skin(read_pref(SKIN_KEY).as_ref().and_then(Value::as_str).unwrap_or("")).to_string()
+    skin::normalize(read_pref(skin::KEY).as_ref().and_then(Value::as_str).unwrap_or("")).to_string()
 }
 
 fn panel_icon_setting() -> String {
@@ -2236,7 +2195,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
     }
 
     fn rebuild_cached_theme(&mut self) {
-        self.cached_theme = active_theme(&self.skin, &self.corners);
+        self.cached_theme = skin::theme(&self.skin, &self.corners);
     }
 
     fn apply_window_theme(&self) -> Task<Message> {
@@ -2294,7 +2253,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             .align_y(Alignment::Center);
         if self.phase() == "ok" {
             let pill = trf("{0} of {1} on", &[self.on_count().to_string(), num(&self.stats, "light_count").to_string()]);
-            header = header.push(container(text::caption(pill)).padding([4, 8]).class(pill_style(&self.skin)));
+            header = header.push(container(text::caption(pill)).padding([4, 8]).class(skin::pill(&self.skin)));
         }
         // Optional Ask AI button (only rendered when explicitly enabled in Settings).
         if self.ask_ai_enabled {
@@ -2347,7 +2306,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             };
             let mut inner = row![text_el].spacing(4).align_y(Alignment::Center);
             if count > 0 {
-                inner = inner.push(container(text::caption(count.to_string())).padding([1, 5]).class(pill_style(&self.skin)));
+                inner = inner.push(container(text::caption(count.to_string())).padding([1, 5]).class(skin::pill(&self.skin)));
             }
             if live {
                 inner = inner.push(swatch_sized(Some(Color::from_rgb(0.95, 0.25, 0.45)), true, 7.0));
@@ -3212,7 +3171,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             container(items)
                 .padding(4)
                 .width(Length::Fill)
-                .class(sub_card(&self.skin)),
+                .class(skin::sub_card(&self.skin)),
         )
         .padding([2, 4, 4, 24])
         .width(Length::Fill)
@@ -3354,7 +3313,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
         ];
         drawer = drawer.push(flex_row(quick).row_spacing(6).column_spacing(6));
 
-        container(container(drawer).padding(10).width(Length::Fill).class(sub_card(&self.skin)))
+        container(container(drawer).padding(10).width(Length::Fill).class(skin::sub_card(&self.skin)))
             .padding([0, 4, 4, 16])
             .into()
     }
@@ -3489,7 +3448,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                     .max_height(160.0)
                     .padding(4)
                     .width(Length::Fill)
-                    .class(sub_card(&self.skin)),
+                    .class(skin::sub_card(&self.skin)),
             );
         }
 
@@ -3704,7 +3663,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                         )
                         .padding([6, 8])
                         .width(Length::Fill)
-                        .class(sub_card(&self.skin)),
+                        .class(skin::sub_card(&self.skin)),
                     );
                 }
                 body = body.push(entries);
@@ -3852,7 +3811,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                     .max_height(150.0)
                     .padding(4)
                     .width(Length::Fill)
-                    .class(sub_card(&self.skin)),
+                    .class(skin::sub_card(&self.skin)),
             );
         }
 
@@ -3894,7 +3853,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                     .max_height(150.0)
                     .padding(4)
                     .width(Length::Fill)
-                    .class(sub_card(&self.skin)),
+                    .class(skin::sub_card(&self.skin)),
             );
         }
 
@@ -4111,7 +4070,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                     .max_height(150.0)
                     .padding(4)
                     .width(Length::Fill)
-                    .class(sub_card(&self.skin)),
+                    .class(skin::sub_card(&self.skin)),
             );
         }
 
@@ -4356,13 +4315,13 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
         page = page.push(setting(
             tr("App skin"),
             tr("Visual accent for cards and borders; Native keeps your desktop theme untouched."),
-            choice(skin_label(&self.skin), self.skin_open, Message::ToggleSkin),
+            choice(skin::label(&self.skin, tr), self.skin_open, Message::ToggleSkin),
         ));
         if self.skin_open {
-            for skin in SKINS {
-                let name = skin_label(skin);
+            for skin in skin::SKINS {
+                let name = skin::label(skin, tr);
                 let label = if self.skin == skin { format!("✓ {name}") } else { name };
-                let row_inner: Element<Message> = if let Some(st) = skin_style(skin) {
+                let row_inner: Element<Message> = if let Some(st) = skin::style(skin) {
                     row![swatch_sized(Some(st.accent), true, 10.0), text::body(label)]
                         .spacing(8)
                         .align_y(Alignment::Center)
@@ -5576,9 +5535,9 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                 self.send(json!({"cmd": "schedule_mode", "mode": mode}));
             }
             Message::SetSkin(skin) => {
-                let skin = normalize_skin(&skin);
+                let skin = skin::normalize(&skin);
                 let value = (skin != "native").then(|| Value::from(skin));
-                self.setting_error = write_pref(SKIN_KEY, value).is_err();
+                self.setting_error = write_pref(skin::KEY, value).is_err();
                 self.skin = skin.to_string();
                 self.skin_open = false;
                 self.rebuild_cached_theme();
@@ -6082,7 +6041,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
         }
         match self.cached_theme.clone() {
             Some(theme) => {
-                let inner: Element<Message> = if skin_style(&self.skin).is_some() {
+                let inner: Element<Message> = if skin::style(&self.skin).is_some() {
                     let bg = Color::from(theme.cosmic().bg_color());
                     let fg = Color::from(theme.cosmic().on_bg_color());
                     container(self.popup_content())

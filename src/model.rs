@@ -13,7 +13,6 @@ pub const FAVORITES_KEY: &str = "favorites";
 pub const EXCLUDE_ALL_ON_KEY: &str = "exclude_all_on";
 pub const CONFIRM_ALL_ON_KEY: &str = "confirm_all_on";
 pub const SCHEDULE_MODE_KEY: &str = "schedule_mode";
-pub const SKIN_KEY: &str = "skin";
 pub const PANEL_ICON_KEY: &str = "panel_icon";
 pub const SHOW_COUNT_KEY: &str = "show_count";
 pub const FONT_SCALE_KEY: &str = "font_scale";
@@ -21,7 +20,6 @@ pub const ASK_AI_KEY: &str = "ask_ai";
 
 pub const DAYS_ORDER: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 pub const SCHEDULE_MODES: [&str; 2] = ["bridge", "local"];
-pub const SKINS: [&str; 6] = ["native", "synthwave", "cozy", "terminal", "disco", "zen"];
 pub const PANEL_ICONS: [&str; 8] = ["bulb", "lamp", "sun", "sparkle", "bolt", "flame", "moon", "dot"];
 pub const FONT_SCALES: [&str; 3] = ["small", "normal", "large"];
 
@@ -914,98 +912,8 @@ pub fn schedule_mode_label(mode: &str) -> String {
     }
 }
 
-// ------------------------------------------------------------------------- Skins, panel icons & font scale
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SkinStyle {
-    pub accent: Color,
-    pub accent_rgb: [u8; 3],
-    pub border_tint: Color,
-    pub bg_tint: Color,
-    pub window_bg: [u8; 3],
-    pub foreground: [u8; 3],
-    pub border_width: f32,
-}
-
-impl SkinStyle {
-    pub fn palette(&self) -> maprisma_kit::look::Palette {
-        maprisma_kit::look::Palette {
-            accent: Some(self.accent_rgb),
-            background: Some(self.window_bg),
-            foreground: Some(self.foreground),
-            red: None,
-            yellow: None,
-            green: None,
-        }
-    }
-}
-
-pub fn normalize_skin(skin: &str) -> &'static str {
-    SKINS.iter().find(|s| **s == skin).copied().unwrap_or("native")
-}
-
-/// Visual accent palette for non-native skins; `None` for `"native"` so the desktop theme stays untouched.
-pub fn skin_style(skin: &str) -> Option<SkinStyle> {
-    match normalize_skin(skin) {
-        "synthwave" => Some(SkinStyle {
-            accent: Color::from_rgb8(0xff, 0x2e, 0x93),
-            accent_rgb: [0xff, 0x2e, 0x93],
-            border_tint: Color::from_rgb8(0x00, 0xe5, 0xff),
-            bg_tint: Color::from_rgb8(0x3a, 0x12, 0x59),
-            window_bg: [0x13, 0x09, 0x24],
-            foreground: [0xf4, 0xea, 0xff],
-            border_width: 1.5,
-        }),
-        "cozy" => Some(SkinStyle {
-            accent: Color::from_rgb8(0xf0, 0x9a, 0x36),
-            accent_rgb: [0xf0, 0x9a, 0x36],
-            border_tint: Color::from_rgb8(0xe0, 0x82, 0x2a),
-            bg_tint: Color::from_rgb8(0x59, 0x30, 0x12),
-            window_bg: [0x21, 0x15, 0x0e],
-            foreground: [0xf5, 0xe8, 0xd6],
-            border_width: 1.25,
-        }),
-        "terminal" => Some(SkinStyle {
-            accent: Color::from_rgb8(0x2c, 0xe8, 0x68),
-            accent_rgb: [0x2c, 0xe8, 0x68],
-            border_tint: Color::from_rgb8(0x22, 0xc5, 0x5e),
-            bg_tint: Color::from_rgb8(0x0d, 0x38, 0x1a),
-            window_bg: [0x09, 0x13, 0x0b],
-            foreground: [0xd2, 0xfc, 0xe0],
-            border_width: 1.25,
-        }),
-        "disco" => Some(SkinStyle {
-            accent: Color::from_rgb8(0xd9, 0x46, 0xef),
-            accent_rgb: [0xd9, 0x46, 0xef],
-            border_tint: Color::from_rgb8(0xfa, 0xcc, 0x15),
-            bg_tint: Color::from_rgb8(0x4c, 0x16, 0x66),
-            window_bg: [0x1c, 0x0c, 0x2b],
-            foreground: [0xf8, 0xec, 0xff],
-            border_width: 1.5,
-        }),
-        "zen" => Some(SkinStyle {
-            accent: Color::from_rgb8(0x52, 0xb7, 0x98),
-            accent_rgb: [0x52, 0xb7, 0x98],
-            border_tint: Color::from_rgb8(0x64, 0xc2, 0xa4),
-            bg_tint: Color::from_rgb8(0x1e, 0x38, 0x32),
-            window_bg: [0x14, 0x1d, 0x1c],
-            foreground: [0xe2, 0xf0, 0xec],
-            border_width: 1.0,
-        }),
-        _ => None,
-    }
-}
-
-pub fn skin_label(skin: &str) -> String {
-    match normalize_skin(skin) {
-        "synthwave" => tr("Synthwave"),
-        "cozy" => tr("Cozy"),
-        "terminal" => tr("Terminal"),
-        "disco" => tr("Disco"),
-        "zen" => tr("Zen"),
-        _ => tr("Native"),
-    }
-}
+// ------------------------------------------------------------------------- Panel icons & font scale
+// (The skins are maprisma_kit::skin.)
 
 pub fn normalize_panel_icon(icon_key: &str) -> &'static str {
     PANEL_ICONS.iter().find(|k| **k == icon_key).copied().unwrap_or("bulb")
@@ -2403,44 +2311,6 @@ mod tests {
         assert_eq!(clamp_mirek(&light, 154), 200);
         assert_eq!(clamp_mirek(&light, 500), 450);
         assert_eq!(clamp_mirek(&light, 370), 370);
-    }
-
-    #[test]
-    fn skins_normalize_and_style() {
-        assert_eq!(normalize_skin(""), "native");
-        assert_eq!(normalize_skin("bogus"), "native");
-        assert_eq!(skin_style("native"), None);
-        for skin in SKINS {
-            assert_eq!(normalize_skin(skin), skin);
-            assert!(!skin_label(skin).is_empty());
-            if skin == "native" {
-                assert!(skin_style(skin).is_none());
-            } else {
-                let st = skin_style(skin).expect("non-native skin should have a style");
-                assert!(st.border_width >= 1.0);
-            }
-        }
-    }
-
-    #[test]
-    fn skin_palettes_populate_theme_colors() {
-        assert!(skin_style("native").is_none());
-        for skin in SKINS {
-            if skin == "native" {
-                continue;
-            }
-            let st = skin_style(skin).expect("non-native skin must have SkinStyle");
-            let pal = st.palette();
-            assert!(!pal.is_empty(), "skin {skin} palette must not be empty");
-            assert_eq!(pal.accent, Some(st.accent_rgb));
-            assert_eq!(pal.background, Some(st.window_bg));
-            assert_eq!(pal.foreground, Some(st.foreground));
-            assert!(pal.red.is_none());
-            assert!(pal.yellow.is_none());
-            assert!(pal.green.is_none());
-            let theme = maprisma_kit::look::theme_from(&pal, Some(12.0));
-            assert!(theme.cosmic().is_dark);
-        }
     }
 
     #[test]

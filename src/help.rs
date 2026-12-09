@@ -16,10 +16,9 @@ use cosmic::iced::widget::{container as iced_container, text as iced_text};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point, Rectangle, Size, Vector};
 use cosmic::widget::{button, column, container, divider, icon, row, scrollable, space, text};
 use cosmic::{Element, theme};
-use maprisma_kit::corners;
+use maprisma_kit::{corners, skin};
 use maprisma_hue_lights::i18n::tr;
 
-use crate::model::skin_style;
 
 const POPUP_WIDTH: f32 = 430.0;
 const POPUP_LIST_MAX_HEIGHT: f32 = 560.0;
@@ -450,7 +449,7 @@ fn dim<'a, M: 'a>(content: impl Into<Cow<'a, str>> + 'a) -> Element<'a, M> {
 }
 
 fn help_card_style(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let base = Color::from(theme.cosmic().on_bg_color());
         let (bg, border, width) = match skin_st {
@@ -474,7 +473,7 @@ fn help_card_style(skin: &str) -> theme::Container<'static> {
 }
 
 fn help_card_button_style(skin: &str) -> theme::Button {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Button::Custom {
         active: Box::new(move |_focused, theme: &cosmic::Theme| {
             let base = Color::from(theme.cosmic().on_bg_color());
@@ -550,7 +549,7 @@ fn help_card_button_style(skin: &str) -> theme::Button {
 }
 
 fn step_badge_style(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let accent = skin_st
             .map(|st| st.accent)
@@ -568,7 +567,7 @@ fn step_badge_style(skin: &str) -> theme::Container<'static> {
 }
 
 fn tip_card_style(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let accent = skin_st
             .map(|st| st.accent)
@@ -586,7 +585,7 @@ fn tip_card_style(skin: &str) -> theme::Container<'static> {
 }
 
 fn preview_frame_style(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let on_bg = Color::from(theme.cosmic().on_bg_color());
         let (bg, border) = match skin_st {

@@ -30,7 +30,7 @@ use cosmic::widget::{
     text, text_input, toggler,
 };
 use cosmic::{Element, theme};
-use maprisma_kit::corners;
+use maprisma_kit::{corners, skin};
 use maprisma_hue_lights::i18n::{tr, trf};
 use serde_json::{Value, json};
 
@@ -42,7 +42,7 @@ use crate::model::{
     is_light_or_room_trigger, j_bool, j_list, j_str, lamp_icon_label,
     lamp_icon_svg, motion_aware_eligible_rooms, normalize_lamp_icon, normalize_trigger_state,
     parse_entertainment_areas, parse_motion_areas, parse_sensors, resolve_name,
-    room_active_schedule_badge, should_show_motion_aware_hint, skin_style, stamp_kind_label,
+    room_active_schedule_badge, should_show_motion_aware_hint, stamp_kind_label,
     synth_target_lights, target_lux_for_archetype, template_label, trigger_state_options,
     valid_hhmm,
 };
@@ -3480,7 +3480,7 @@ fn dim_caption<'a>(content: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Elemen
 }
 
 fn studio_card(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let base = Color::from(theme.cosmic().on_bg_color());
         let (bg, border, width) = match skin_st {
@@ -3496,7 +3496,7 @@ fn studio_card(skin: &str) -> theme::Container<'static> {
 }
 
 fn dialog_card(skin: &str) -> theme::Container<'static> {
-    let skin_st = skin_style(skin);
+    let skin_st = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let bg = Color::from(theme.cosmic().bg_color());
         let accent: Color = theme.cosmic().accent_color().into();
