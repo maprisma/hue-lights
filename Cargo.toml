@@ -1,6 +1,6 @@
 [package]
 name = "maprisma-hue-lights"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 license = "MIT"
 description = "Maprisma Lights: multi-brand local smart lighting & Floorplan Studio for Linux (COSMIC, KDE, Hyprland)"
@@ -11,13 +11,13 @@ path = "src/tray/main.rs"
 
 [dependencies]
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
-futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # POSIX localtime_r in src/model.rs.
 libc = "0.2"
 tokio = { version = "1", features = ["process", "io-util", "time", "macros", "rt", "rt-multi-thread", "sync"] }
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.3.1" }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.4.0" }
+maprisma-kit-tray = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.4.0" }
 
 [dependencies.libcosmic]
 # pop-os/libcosmic 95236a9 (what COSMIC's own applets 1.11 are built against) plus one fix:
