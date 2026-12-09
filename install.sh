@@ -64,6 +64,8 @@ NoDisplay=false
 Categories=Utility;
 StartupWMClass=$id.Window
 EOF
+# A tray the user hid (Maprisma Settings › Bar adds Hidden=true) stays hidden.
+hidden=0; grep -qsx Hidden=true "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.Tray.desktop" && hidden=1
 cat > "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.Tray.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -80,6 +82,7 @@ Icon=$id-symbolic
 Terminal=false
 OnlyShowIn=KDE;Hyprland;
 EOF
+if (( hidden )); then echo Hidden=true >> "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.Tray.desktop"; fi
 install -Dm644 scripts/hue-lights.py "$data/maprisma-hue-lights/scripts/hue-lights.py"
 if [[ -f scripts/hue_providers.py ]]; then
     install -Dm644 scripts/hue_providers.py "$data/maprisma-hue-lights/scripts/hue_providers.py"
