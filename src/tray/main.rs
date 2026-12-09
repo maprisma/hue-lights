@@ -43,16 +43,20 @@ fn action_of(event: Event, menu: &model::Item) -> Option<Action> {
     }
 }
 
-/// "Open": the window's own `Show` first, then the compositor brings it forward (`Show` alone
-/// can't raise a Wayland window); no window: it is started.
+/// "Open": an open window gets its own `Show` (at most 2 s, a hanging window must not stop
+/// the tray), then the compositor brings that same window forward (`Show` alone can't raise a
+/// Wayland window); no window: it is started.
 async fn open(window: &AppWindow, connection: &Connection) {
-    if let Some(owner) = window.owner(connection).await {
-        if let Ok(proxy) = zbus::Proxy::new(connection, owner.as_str(), "/Window", WINDOW_INTERFACE).await {
-            let _ = proxy.call::<_, _, ()>("Show", &()).await;
-        }
+    let Some(owner) = window.owner(connection).await else {
+        window.open(connection).await;
+        return;
+    };
+    if let Ok(proxy) = zbus::Proxy::new(connection, owner.as_str(), "/Window", WINDOW_INTERFACE).await {
+        let _ = tokio::time::timeout(SHOW_LIMIT, proxy.call::<_, _, ()>("Show", &())).await;
     }
-    window.open(connection).await;
+    window.raise(connection, owner.as_str()).await;
 }
+const SHOW_LIMIT: Duration = Duration::from_secs(2);
 
 /// The interface settings file the window writes (same place as i18n's).
 fn config_path() -> std::path::PathBuf {
@@ -172,6 +176,13 @@ mod tests {
         assert_eq!(action_of(Event::Menu(99), &ours), None);
         assert_eq!(action_of(Event::Activate { x: 0, y: 0 }, &ours), Some(Action::Activate));
         assert_eq!(action_of(Event::SecondaryActivate { x: 0, y: 0 }, &ours), Some(Action::Open));
+        assert_eq!(action_of(Event::Scroll { delta: 1, orientation: "vertical".into() }, &ours), None);
+        assert_eq!(action_of(Event::MenuOpened(0), &ours), None);
+        assert_eq!(action_of(Event::MenuClosed(0), &ours), None);
+        assert_eq!(action_of(Event::Menu(3), &ours), None);
+        for id in [1, 2, 3, 10] {
+            assert!(shown.find(id).unwrap().enabled);
+        }
         // The error line after a failed save is shown but does nothing.
         let error = model::menu_error();
         let shown = menu_of(&error);
