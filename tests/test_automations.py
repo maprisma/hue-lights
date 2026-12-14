@@ -443,7 +443,9 @@ class ScheduleTests(Base):
         self.assertEqual(sunset["scene_id"], SCENE1)
 
     def test_schedule_payload_roundtrip_and_fallback_script_id(self):
-        _, fallback = hue.parse_schedules(sample_resources())
+        resources = sample_resources()
+        rooms, _, _ = hue.build_model(resources)
+        _, fallback = hue.parse_schedules(resources)
         self.assertEqual(fallback, hue.DEFAULT_SCHEDULE_SCRIPT_ID)
 
         cmd = {
@@ -458,23 +460,64 @@ class ScheduleTests(Base):
             "action": "off",
             "fade_min": 5,
         }
-        payload = hue.build_schedule_payload(cmd, fallback)
+        payload = hue.build_schedule_payload(cmd, fallback, rooms=rooms)
         self.assertIsNotNone(payload)
         self.assertEqual(payload["script_id"], hue.DEFAULT_SCHEDULE_SCRIPT_ID)
-        parsed, _ = hue.parse_schedules(sample_resources() + [dict(payload, id=SCHED1)])
+        cfg = payload["configuration"]
+        self.assertIn("when_extended", cfg)
+        self.assertNotIn("when", cfg)
+        self.assertNotIn("fade_out_duration", cfg)
+        self.assertEqual(cfg["where"], [{"group": {"rid": R1, "rtype": "room"}}])
+        self.assertEqual(cfg["what"][0]["group"], {"rid": R1, "rtype": "room"})
+        self.assertEqual(cfg["what"][0]["actions"][0]["action"], {"on": {"on": False}})
+        parsed, _ = hue.parse_schedules(resources + [dict(payload, id=SCHED1)], rooms=rooms)
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["name"], "Night Off")
+        self.assertEqual(parsed[0]["target_kind"], "room")
+        self.assertEqual(parsed[0]["target_id"], R1)
         self.assertEqual(parsed[0]["time"], "23:30")
         self.assertEqual(parsed[0]["days"], ["mon", "fri"])
         self.assertEqual(parsed[0]["action"], "off")
-        self.assertEqual(parsed[0]["fade_min"], 5)
+
+        # Single-light schedule includes parent room group + items and caps name to 32 chars
+        light_cmd = {
+            "cmd": "schedule_create",
+            "name": "A" * 50,
+            "enabled": True,
+            "target_kind": "light",
+            "target_id": L1,
+            "trigger_kind": "time",
+            "time": "08:15",
+            "days": ["tue"],
+            "action": "on",
+            "bri": 65,
+        }
+        light_payload = hue.build_schedule_payload(light_cmd, fallback, rooms=rooms)
+        self.assertIsNotNone(light_payload)
+        self.assertEqual(len(light_payload["metadata"]["name"]), 32)
+        self.assertEqual(light_payload["configuration"]["where"][0]["group"], {"rid": R1, "rtype": "room"})
+        self.assertEqual(light_payload["configuration"]["where"][0]["items"], [{"rid": L1, "rtype": "light"}])
+        parsed_light, _ = hue.parse_schedules(resources + [dict(light_payload, id=SCHED2)], rooms=rooms)
+        self.assertEqual(parsed_light[0]["target_kind"], "light")
+        self.assertEqual(parsed_light[0]["target_id"], L1)
+        self.assertEqual(parsed_light[0]["action"], "on")
+        self.assertEqual(parsed_light[0]["bri"], 65)
+
+        # Single-light not in any room falls back to bridge_home group
+        home_id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        loose_payload = hue.build_schedule_payload(light_cmd, fallback, rooms=[], bridge_home_id=home_id)
+        self.assertIsNotNone(loose_payload)
+        self.assertEqual(loose_payload["configuration"]["where"][0]["group"], {"rid": home_id, "rtype": "bridge_home"})
+        self.assertEqual(loose_payload["configuration"]["where"][0]["items"], [{"rid": L1, "rtype": "light"}])
+        # Room with no lights cannot build on/off action payload
+        self.assertIsNone(hue.build_schedule_payload(cmd, fallback, rooms=[]))
 
         # Invalid schedule_create inputs rejected
-        self.assertIsNone(hue.build_schedule_payload(dict(cmd, time="25:00")))
-        self.assertIsNone(hue.build_schedule_payload(dict(cmd, target_id="bad")))
-        self.assertIsNone(hue.build_schedule_payload(dict(cmd, days=["funday"])))
-        self.assertIsNone(hue.build_schedule_payload(dict(cmd, action="scene", scene_id="bad")))
-        self.assertIsNone(hue.build_schedule_payload(dict(cmd, fade_min=float("nan"))))
+        self.assertIsNone(hue.build_schedule_payload(dict(cmd, time="25:00"), rooms=rooms))
+        self.assertIsNone(hue.build_schedule_payload(dict(cmd, target_id="bad"), rooms=rooms))
+        self.assertIsNone(hue.build_schedule_payload(dict(cmd, days=["funday"]), rooms=rooms))
+        self.assertIsNone(hue.build_schedule_payload(dict(cmd, action="scene", scene_id="bad"), rooms=rooms))
+        self.assertIsNone(hue.build_schedule_payload(dict(cmd, fade_min=float("nan")), rooms=rooms))
 
     def test_schedule_cap_and_commands(self):
         many = sample_resources() + [

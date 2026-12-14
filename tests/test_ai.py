@@ -463,15 +463,15 @@ class TestSchedules(BaseAITest):
         method, path, payload = h.api_queue[0]
         self.assertEqual(method, "POST")
         self.assertEqual(path, "/clip/v2/resource/behavior_instance")
-        self.assertEqual(payload["configuration"]["when"]["time_point"]["type"], "sunset")
+        self.assertEqual(payload["configuration"]["when_extended"]["start_at"]["time_point"]["type"], "sunset")
 
         h2 = _make_hue(self._tmp.name, german_names=True, schedule_mode="local")
         res2 = ai_mod.execute_ask_ai(h2, "Schalte Büro bei Sonnenaufgang aus")
         self.assertTrue(res2["ok"])
         self.assertEqual(len(h2.api_queue), 1)
         _, _, payload2 = h2.api_queue[0]
-        self.assertEqual(payload2["configuration"]["when"]["time_point"]["type"], "sunrise")
-        self.assertEqual(payload2["configuration"]["what"], [{"on": {"on": False}}])
+        self.assertEqual(payload2["configuration"]["when_extended"]["start_at"]["time_point"]["type"], "sunrise")
+        self.assertEqual(payload2["configuration"]["what"][0]["actions"][0]["action"], {"on": {"on": False}})
 
 
 class TestRules(BaseAITest):

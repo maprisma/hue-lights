@@ -140,7 +140,7 @@ MAX_CASCADE_DEPTH = 3
 SSE_BACKOFF = (2.0, 5.0, 15.0, 30.0)
 SSE_READ_TIMEOUT = 15.0
 LOCAL_SCHEDULE_POLL_CAP = 15.0
-DEFAULT_SCHEDULE_SCRIPT_ID = "7e571ac6-f363-42e1-809a-49656328a7a7"
+DEFAULT_SCHEDULE_SCRIPT_ID = "7238c707-8693-4f19-9095-ccdc1444d228"
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 BRIDGE_ID_RE = re.compile(r"^[0-9A-F]{16}$")
@@ -554,6 +554,16 @@ def build_model(resources):
         })
     rooms.sort(key=lambda r: (r["kind"] != "room", r["name"].lower()))
     return rooms, len(lights), sum(1 for l in lights.values() if (l.get("on") or {}).get("on"))
+
+
+def extract_bridge_home_id(resources):
+    """Extract the bridge_home resource UUID from a CLIP v2 /resource list."""
+    if not isinstance(resources, list):
+        return ""
+    for res in resources:
+        if isinstance(res, dict) and res.get("type") == "bridge_home" and valid_uuid(res.get("id")):
+            return res["id"]
+    return ""
 
 
 def extract_bridge_home_gl(resources):
@@ -1344,18 +1354,23 @@ def parse_schedules(resources, rooms=None):
         raw_days = when.get("recurrence_days") if isinstance(when.get("recurrence_days"), list) else when_ext.get("recurrence_days")
         days = _normalize_days(raw_days)
 
-        # Target
+        # Target (check explicit items before group so single-light schedules keep target_kind="light")
         target_kind, target_id = "", ""
         where = cfg.get("where")
         if isinstance(where, list):
             for w in where:
                 if not isinstance(w, dict):
                     continue
+                items = w.get("items")
+                if isinstance(items, list) and len(items) == 1:
+                    it = items[0]
+                    if isinstance(it, dict) and it.get("rtype") == "light" and valid_uuid(it.get("rid")):
+                        target_kind, target_id = "light", it["rid"]
+                        break
                 grp = w.get("group")
                 if isinstance(grp, dict) and grp.get("rtype") in ("light", "room", "zone") and valid_uuid(grp.get("rid")):
                     target_kind, target_id = grp["rtype"], grp["rid"]
                     break
-                items = w.get("items")
                 if isinstance(items, list):
                     for it in items:
                         if isinstance(it, dict) and it.get("rtype") in ("light", "room", "zone") and valid_uuid(it.get("rid")):
@@ -1402,6 +1417,29 @@ def parse_schedules(resources, rooms=None):
             if isinstance(recall, dict) and valid_uuid(recall.get("rid")):
                 action, scene_id, matched_what = "scene", recall["rid"], True
                 break
+            actions = entry.get("actions")
+            if isinstance(actions, list):
+                for a in actions:
+                    if not isinstance(a, dict):
+                        continue
+                    act = a.get("action") if isinstance(a.get("action"), dict) else a
+                    on_obj = act.get("on")
+                    dim_obj = act.get("dimming")
+                    if isinstance(on_obj, dict) and isinstance(on_obj.get("on"), bool):
+                        action = "on" if on_obj["on"] else "off"
+                        matched_what = True
+                        if action == "on" and isinstance(dim_obj, dict) and dim_obj.get("brightness") is not None and not isinstance(dim_obj.get("brightness"), bool):
+                            b = finite(dim_obj.get("brightness"), None, 1.0, 100.0)
+                            if b is not None:
+                                bri = int(round(b))
+                        break
+                    if isinstance(dim_obj, dict) and dim_obj.get("brightness") is not None and not isinstance(dim_obj.get("brightness"), bool):
+                        b = finite(dim_obj.get("brightness"), None, 1.0, 100.0)
+                        if b is not None:
+                            action, bri, matched_what = "on", int(round(b)), True
+                            break
+                if matched_what:
+                    break
             on_obj = entry.get("on")
             dim_obj = entry.get("dimming")
             if isinstance(on_obj, dict) and isinstance(on_obj.get("on"), bool):
@@ -1443,7 +1481,7 @@ def parse_schedules(resources, rooms=None):
     return schedules, script_id
 
 
-def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID):
+def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None, bridge_home_id=""):
     """Validate schedule_create inputs and build a CLIP v2 behavior_instance POST payload, or None."""
     if not isinstance(cmd, dict):
         return None
@@ -1503,11 +1541,7 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID):
         scene_id = cmd.get("scene_id")
         if not valid_uuid(scene_id):
             return None
-        what = [{"recall": {"rid": scene_id, "rtype": "scene"}}]
-    elif action == "off":
-        what = [{"on": {"on": False}}]
-    else:
-        entry = {"on": {"on": True}}
+    elif action == "on":
         raw_bri = cmd.get("bri")
         if raw_bri is not None:
             if isinstance(raw_bri, bool) or not isinstance(raw_bri, (int, float)):
@@ -1516,8 +1550,6 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID):
             if b is None:
                 return None
             bri = int(round(b))
-            entry["dimming"] = {"brightness": bri}
-        what = [entry]
 
     raw_fade = cmd.get("fade_min", 0)
     if raw_fade is None:
@@ -1527,26 +1559,74 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID):
     fade = finite(raw_fade, None, 0.0, 60.0)
     if fade is None:
         return None
-    fade_min = int(round(fade))
 
     enabled = cmd.get("enabled", True)
     if not isinstance(enabled, bool):
         return None
-    name = clean(cmd.get("name") or "", 60) or "Schedule"
+    # Hue CLIP v2 ResourceName enforces maxLength: 32
+    name = clean(cmd.get("name") or "", 32) or "Schedule"
 
-    when = {"time_point": time_point}
-    if days:
-        when["recurrence_days"] = [DAY_SHORT_TO_FULL[d] for d in days]
-    if target_kind == "light":
-        where = [{"items": [{"rid": target_id, "rtype": "light"}]}]
+    # Resolve group + target lights for Hue CLIP v2 schedule_config.json:
+    # - where[0] always requires "group" (room, zone, or bridge_home); single-light targets add "items"
+    # - what[0] always requires "group" plus either "recall" (scene) or "actions" (per-light on/dimming)
+    room_list = rooms if isinstance(rooms, list) else []
+    group = None
+    light_ids = []
+    if target_kind in ("room", "zone"):
+        group = {"rid": target_id, "rtype": target_kind}
+        where = [{"group": group}]
+        if action in ("on", "off"):
+            for r in room_list:
+                if isinstance(r, dict) and r.get("id") == target_id and r.get("kind") == target_kind:
+                    for l in r.get("lights") or []:
+                        lid = l.get("id") if isinstance(l, dict) else None
+                        if valid_uuid(lid) and lid not in light_ids:
+                            light_ids.append(lid)
+                    break
+            if not light_ids:
+                return None
     else:
-        where = [{"group": {"rid": target_id, "rtype": target_kind}}]
-    config = {"where": where, "when": when, "what": what}
-    if fade_min > 0:
-        if action == "off":
-            config["fade_out_duration"] = {"seconds": fade_min * 60}
+        parent_room = None
+        parent_zone = None
+        for r in room_list:
+            if not isinstance(r, dict) or not valid_uuid(r.get("id")):
+                continue
+            rkind = r.get("kind")
+            if rkind not in ("room", "zone"):
+                continue
+            if any(isinstance(l, dict) and l.get("id") == target_id for l in (r.get("lights") or [])):
+                if rkind == "room" and parent_room is None:
+                    parent_room = {"rid": r["id"], "rtype": "room"}
+                    break
+                if rkind == "zone" and parent_zone is None:
+                    parent_zone = {"rid": r["id"], "rtype": "zone"}
+        if parent_room is not None:
+            group = parent_room
+        elif parent_zone is not None:
+            group = parent_zone
+        elif valid_uuid(bridge_home_id):
+            group = {"rid": bridge_home_id, "rtype": "bridge_home"}
         else:
-            config["fade_in_duration"] = {"seconds": fade_min * 60}
+            return None
+        where = [{"group": group, "items": [{"rid": target_id, "rtype": "light"}]}]
+        light_ids = [target_id]
+
+    if action == "scene":
+        what = [{"group": group, "recall": {"rid": scene_id, "rtype": "scene"}}]
+    else:
+        act = {"on": {"on": action == "on"}}
+        if action == "on" and bri is not None:
+            act["dimming"] = {"brightness": bri}
+        what = [{
+            "group": group,
+            "actions": [{"target": {"rid": lid, "rtype": "light"}, "action": dict(act)} for lid in light_ids],
+        }]
+
+    when_extended = {"start_at": {"time_point": time_point}}
+    if days:
+        when_extended["recurrence_days"] = [DAY_SHORT_TO_FULL[d] for d in days]
+
+    config = {"where": where, "when_extended": when_extended, "what": what}
     return {
         "type": "behavior_instance",
         "script_id": script_id,
@@ -5138,6 +5218,7 @@ class Hue:
         self.rooms = []
         self.light_count = 0
         self.on_count = 0
+        self.bridge_home_id = ""
         self.bridge_home_gl = ""
         self.bridge_model_id = ""
         self.sensors = []
@@ -5496,6 +5577,14 @@ class Hue:
         if status in (401, 403):
             raise PermissionError("bridge rejected the app key")
         if status >= 400:
+            desc = ""
+            if isinstance(data, dict) and isinstance(data.get("errors"), list):
+                for err in data["errors"]:
+                    if isinstance(err, dict) and isinstance(err.get("description"), str) and err["description"].strip():
+                        desc = err["description"].strip()
+                        break
+            if desc and not desc.startswith("{"):
+                raise OSError("bridge HTTP %d: %s" % (status, clean(desc, 80)))
             raise OSError("bridge returned HTTP %d" % status)
         errors = data.get("errors") if isinstance(data, dict) else None
         if isinstance(errors, list) and errors:
@@ -5512,6 +5601,7 @@ class Hue:
             if not isinstance(data, dict) or not isinstance(data.get("data"), list):
                 raise ValueError("unexpected reply")
             rooms, total, on = build_model(data["data"])
+            bridge_home_id = extract_bridge_home_id(data["data"])
             bridge_home_gl = extract_bridge_home_gl(data["data"])
             bridge_model_id = extract_bridge_model_id(data["data"])
             motion_areas = parse_motion_areas(data["data"], rooms)
@@ -5528,6 +5618,7 @@ class Hue:
                         self.rooms, self.light_count, self.on_count = rooms, total, on
                     else:
                         annotate_motion_aware_lights(self.rooms, motion_areas)
+                    self.bridge_home_id = bridge_home_id
                     self.bridge_home_gl = bridge_home_gl
                     self.bridge_model_id = bridge_model_id
                     self.motion_areas = motion_areas
@@ -5666,7 +5757,7 @@ class Hue:
                     save_config(config)
                     self.conn_generation += 1
                     self.rooms, self.light_count, self.on_count, self.pending = [], 0, 0, {}
-                    self.bridge_home_gl, self.bridge_schedules, self.api_queue = "", [], []
+                    self.bridge_home_id, self.bridge_home_gl, self.bridge_schedules, self.api_queue = "", "", [], []
                     self.bridge_model_id, self.sensors, self._sensor_service_owners, self.motion_areas = "", [], {}, []
                     self.motion_area_candidates, self.motion_area_candidate_rooms = 0, []
                     self.entertainment_areas, self._light_to_ent_service = [], {}
@@ -6555,7 +6646,7 @@ class Hue:
                 removed = remove_config()
                 self.pair_ip = ""
                 self.config, self.rooms, self.light_count, self.on_count = {}, [], 0, 0
-                self.bridge_home_gl, self.bridge_schedules = "", []
+                self.bridge_home_id, self.bridge_home_gl, self.bridge_schedules = "", "", []
                 self.bridge_model_id, self.sensors, self._sensor_service_owners, self.motion_areas = "", [], {}, []
                 self.motion_area_candidates, self.motion_area_candidate_rooms = 0, []
                 self.entertainment_areas, self._light_to_ent_service = [], {}
@@ -6776,11 +6867,26 @@ class Hue:
             else:
                 with self.lock:
                     if not self.known_target(cmd.get("target_kind"), cmd.get("target_id")):
+                        self.set_error("", "Schedule could not be saved (unknown target).")
+                        self.emit()
                         return
                     if cmd.get("action") == "scene" and not self.known("scene", cmd.get("scene_id")):
+                        self.set_error("", "Schedule could not be saved (unknown scene).")
+                        self.emit()
                         return
-                    payload = build_schedule_payload(cmd, getattr(self, "schedule_script_id", DEFAULT_SCHEDULE_SCRIPT_ID))
-                    if payload is None or len(self.api_queue) >= MAX_API_QUEUE:
+                    if len(self.api_queue) >= MAX_API_QUEUE:
+                        self.set_error("", "Schedule queue is full, try again.")
+                        self.emit()
+                        return
+                    payload = build_schedule_payload(
+                        cmd,
+                        getattr(self, "schedule_script_id", DEFAULT_SCHEDULE_SCRIPT_ID),
+                        rooms=self.rooms,
+                        bridge_home_id=getattr(self, "bridge_home_id", ""),
+                    )
+                    if payload is None:
+                        self.set_error("", "Schedule could not be saved (invalid settings).")
+                        self.emit()
                         return
                     self.api_queue.append(("POST", "/clip/v2/resource/behavior_instance", payload))
                 self.wake.set()
