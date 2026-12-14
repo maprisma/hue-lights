@@ -6890,6 +6890,101 @@ class Hue:
                         return
                     self.api_queue.append(("POST", "/clip/v2/resource/behavior_instance", payload))
                 self.wake.set()
+        elif name == "schedule_update" and (self.config or self._has_extra_providers()):
+            sid = cmd.get("id")
+            if not valid_uuid(sid):
+                return
+            with self.lock:
+                local_target = next((s for s in self.local_schedules if s["id"] == sid), None)
+                if local_target is not None:
+                    if not self.known_target(cmd.get("target_kind"), cmd.get("target_id")):
+                        self.set_error("", "Schedule could not be saved (unknown target).")
+                        self.emit()
+                        return
+                    if cmd.get("action") == "scene" and not self.known("scene", cmd.get("scene_id")):
+                        self.set_error("", "Schedule could not be saved (unknown scene).")
+                        self.emit()
+                        return
+                    raw_sched = {
+                        "id": sid,
+                        "name": cmd.get("name"),
+                        "enabled": cmd.get("enabled") if isinstance(cmd.get("enabled"), bool) else local_target.get("enabled", True),
+                        "target_kind": cmd.get("target_kind"),
+                        "target_id": cmd.get("target_id"),
+                        "target_name": self._target_name(cmd.get("target_kind"), cmd.get("target_id")) or cmd.get("target_name", ""),
+                        "trigger_kind": "time",
+                        "time": cmd.get("time"),
+                        "offset_min": 0,
+                        "days": cmd.get("days", []),
+                        "action": cmd.get("action"),
+                        "bri": cmd.get("bri"),
+                        "scene_id": cmd.get("scene_id", ""),
+                        "fade_min": cmd.get("fade_min", 0),
+                        "source": "local",
+                    }
+                    sched = validate_local_schedule(raw_sched)
+                    if sched is None:
+                        self.set_error("", "Schedule could not be saved (invalid settings).")
+                        self.emit()
+                        return
+                    time_changed = local_target.get("time") != sched["time"]
+                    def _upd_sched(data):
+                        for i, s in enumerate(data["schedules"]):
+                            if s["id"] == sid:
+                                if not time_changed and s.get("last_fired"):
+                                    data["schedules"][i] = dict(sched, last_fired=s["last_fired"])
+                                else:
+                                    data["schedules"][i] = sched
+                                return True
+                        return False
+                    merged = update_local_schedules(_upd_sched)
+                    self.schedule_mode = merged["mode"]
+                    self.local_schedules = merged["schedules"]
+                    if time_changed:
+                        self._local_sched_fired.pop(sid, None)
+                    self._rebuild_schedules()
+                    handled_local = True
+                else:
+                    handled_local = False
+                    if not self.config:
+                        return
+                    bridge_target = next((s for s in self.bridge_schedules if s["id"] == sid), None)
+                    if bridge_target is None:
+                        return
+                    if is_extra_resource(cmd.get("target_id")) or is_extra_resource(cmd.get("scene_id")):
+                        self.set_error("", "Schedule could not be saved (unknown target).")
+                        self.emit()
+                        return
+                    if not self.known_target(cmd.get("target_kind"), cmd.get("target_id")):
+                        self.set_error("", "Schedule could not be saved (unknown target).")
+                        self.emit()
+                        return
+                    if cmd.get("action") == "scene" and not self.known("scene", cmd.get("scene_id")):
+                        self.set_error("", "Schedule could not be saved (unknown scene).")
+                        self.emit()
+                        return
+                    if len(self.api_queue) >= MAX_API_QUEUE:
+                        self.set_error("", "Schedule queue is full, try again.")
+                        self.emit()
+                        return
+                    upd_cmd = dict(cmd)
+                    if not isinstance(upd_cmd.get("enabled"), bool):
+                        upd_cmd["enabled"] = bool(bridge_target.get("enabled", True))
+                    payload = build_schedule_payload(
+                        upd_cmd,
+                        getattr(self, "schedule_script_id", DEFAULT_SCHEDULE_SCRIPT_ID),
+                        rooms=self.rooms,
+                        bridge_home_id=getattr(self, "bridge_home_id", ""),
+                    )
+                    if payload is None:
+                        self.set_error("", "Schedule could not be saved (invalid settings).")
+                        self.emit()
+                        return
+                    put_body = {k: payload[k] for k in ("enabled", "metadata", "configuration") if k in payload}
+                    self.api_queue.append(("PUT", "/clip/v2/resource/behavior_instance/%s" % sid, put_body))
+            if handled_local:
+                self.emit()
+            self.wake.set()
         elif name == "schedule_toggle":
             sid = cmd.get("id")
             enabled = cmd.get("enabled")

@@ -556,12 +556,16 @@ class ScheduleTests(Base):
                   "trigger_kind": "time", "time": "08:00", "action": "on"})
         self.assertEqual(h.api_queue, [])
 
-        # Valid create, toggle, delete
+        # Valid create, update, toggle, delete
         h.handle({"cmd": "schedule_create", "name": "Good", "target_kind": "light", "target_id": L1,
                   "trigger_kind": "sunrise", "offset_min": 10, "days": ["mon"], "action": "on", "bri": 60})
+        h.handle({"cmd": "schedule_update", "id": SCHED1, "name": "Updated Morning", "target_kind": "room",
+                  "target_id": R1, "trigger_kind": "time", "time": "08:30", "days": ["tue"], "action": "off"})
         h.handle({"cmd": "schedule_toggle", "id": SCHED1, "enabled": False})
         h.handle({"cmd": "schedule_delete", "id": SCHED1})
         # Unknown schedule ID ignored
+        h.handle({"cmd": "schedule_update", "id": SCHED2, "name": "Nope", "target_kind": "room",
+                  "target_id": R1, "trigger_kind": "time", "time": "08:30", "action": "off"})
         h.handle({"cmd": "schedule_delete", "id": SCHED2})
 
         while h.send_api_queue():
@@ -569,9 +573,13 @@ class ScheduleTests(Base):
         self.assertEqual([(m, p) for m, p, _ in sent], [
             ("POST", "/clip/v2/resource/behavior_instance"),
             ("PUT", "/clip/v2/resource/behavior_instance/" + SCHED1),
+            ("PUT", "/clip/v2/resource/behavior_instance/" + SCHED1),
             ("DELETE", "/clip/v2/resource/behavior_instance/" + SCHED1),
         ])
-        self.assertEqual(sent[1][2], {"enabled": False})
+        self.assertEqual(sent[1][2]["metadata"]["name"], "Updated Morning")
+        self.assertNotIn("type", sent[1][2])
+        self.assertNotIn("script_id", sent[1][2])
+        self.assertEqual(sent[2][2], {"enabled": False})
         self.assertEqual(h.last_refresh, 0.0)
 
 
@@ -1047,6 +1055,22 @@ class LocalScheduleTests(Base):
         self.assertEqual(h.api_queue, [])
         self.assertFalse(h.local_schedules[0]["enabled"])
         self.assertFalse(hue.load_local_schedules()["schedules"][0]["enabled"])
+
+        # Update local schedule in place (preserves ID & enabled state, updates time/name/action)
+        h.handle({
+            "cmd": "schedule_update", "id": local_s["id"], "name": "Desk Evening", "target_kind": "light",
+            "target_id": L1, "trigger_kind": "time", "time": "21:45", "days": ["tue", "thu"],
+            "action": "off", "fade_min": 5,
+        })
+        self.assertEqual(h.api_queue, [])
+        self.assertEqual(len(h.local_schedules), 1)
+        self.assertEqual(h.local_schedules[0]["id"], local_s["id"])
+        self.assertEqual(h.local_schedules[0]["name"], "Desk Evening")
+        self.assertEqual(h.local_schedules[0]["time"], "21:45")
+        self.assertEqual(h.local_schedules[0]["days"], ["tue", "thu"])
+        self.assertEqual(h.local_schedules[0]["action"], "off")
+        self.assertFalse(h.local_schedules[0]["enabled"])
+        self.assertEqual(hue.load_local_schedules()["schedules"][0]["time"], "21:45")
 
         # Toggle bridge schedule still queues PUT to Bridge
         h.handle({"cmd": "schedule_toggle", "id": SCHED1, "enabled": False})

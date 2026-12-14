@@ -603,6 +603,9 @@ pub fn format_unix_ts(ts: i64) -> String {
 
 #[derive(Debug, Clone)]
 pub struct ScheduleDraft {
+    pub editing_id: Option<String>,
+    pub editing_source: Option<String>,
+    pub bri_unset: bool,
     pub name: String,
     pub target_kind: String, // "light" | "room" | "zone"
     pub target_id: String,
@@ -627,6 +630,9 @@ impl ScheduleDraft {
             None => (String::new(), String::new(), String::new()),
         };
         Self {
+            editing_id: None,
+            editing_source: None,
+            bri_unset: false,
             name: String::new(),
             target_kind,
             target_id,
@@ -641,6 +647,102 @@ impl ScheduleDraft {
             scene_id: String::new(),
             scene_name: String::new(),
             fade_min: 0,
+            error: None,
+        }
+    }
+
+    pub fn from_schedule(sch: &Value, stats: &Value) -> Self {
+        fn gstr<'a>(v: &'a Value, k: &str) -> &'a str {
+            v.get(k).and_then(|x| x.as_str()).unwrap_or("")
+        }
+        let id = gstr(sch, "id").to_string();
+        let source = match gstr(sch, "source") {
+            "" => None,
+            src => Some(src.to_string()),
+        };
+        let target_kind = gstr(sch, "target_kind").to_string();
+        let target_id = gstr(sch, "target_id").to_string();
+        let target_name = match gstr(sch, "target_name") {
+            "" => resolve_name(stats, &target_kind, &target_id),
+            n => n.to_string(),
+        };
+        let trigger_kind = match gstr(sch, "trigger_kind") {
+            "sunrise" => "sunrise",
+            "sunset" => "sunset",
+            _ => "time",
+        }
+        .to_string();
+        let time = match gstr(sch, "time") {
+            "" => "07:00".to_string(),
+            t => t.to_string(),
+        };
+        let offset_min = sch
+            .get("offset_min")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .clamp(-120, 120) as i32;
+        let parsed_days: HashSet<String> = sch
+            .get("days")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let days = if parsed_days.is_empty() {
+            DAYS_ORDER.iter().map(|d| (*d).to_string()).collect()
+        } else {
+            parsed_days
+        };
+        let action = match gstr(sch, "action") {
+            "off" => "off",
+            "scene" => "scene",
+            _ => "on",
+        }
+        .to_string();
+        let raw_bri = sch.get("bri").and_then(|v| v.as_u64());
+        let bri_unset = raw_bri.is_none();
+        let bri = raw_bri
+            .map(|v| v.clamp(1, 100) as u8)
+            .unwrap_or(80);
+        let scene_id = gstr(sch, "scene_id").to_string();
+        let scene_name = if scene_id.is_empty() {
+            String::new()
+        } else {
+            stats
+                .get("rooms")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .flat_map(|r| r.get("scenes").and_then(|v| v.as_array()).into_iter().flatten())
+                .find(|sc| gstr(sc, "id") == scene_id)
+                .map(|sc| gstr(sc, "name").to_string())
+                .unwrap_or_default()
+        };
+        let fade_min = sch
+            .get("fade_min")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(60) as u16;
+        Self {
+            editing_id: if id.is_empty() { None } else { Some(id) },
+            editing_source: source,
+            bri_unset,
+            name: gstr(sch, "name").to_string(),
+            target_kind,
+            target_id,
+            target_name,
+            target_picker_open: false,
+            trigger_kind,
+            time,
+            offset_min,
+            days,
+            action,
+            bri,
+            scene_id,
+            scene_name,
+            fade_min,
             error: None,
         }
     }
@@ -693,8 +795,29 @@ impl ScheduleDraft {
         } else {
             self.name.trim().to_string()
         };
-        let bri = if self.action == "on" { json!(self.bri.clamp(1, 100)) } else { Value::Null };
+        let bri = if self.action == "on" && !self.bri_unset {
+            json!(self.bri.clamp(1, 100))
+        } else {
+            Value::Null
+        };
         let scene_id = if self.action == "scene" { self.scene_id.as_str() } else { "" };
+        if let Some(id) = &self.editing_id {
+            return Ok(json!({
+                "cmd": "schedule_update",
+                "id": id,
+                "name": name,
+                "target_kind": self.target_kind,
+                "target_id": self.target_id,
+                "trigger_kind": self.trigger_kind,
+                "time": if self.trigger_kind == "time" { self.time.trim() } else { "" },
+                "offset_min": if self.trigger_kind == "time" { 0 } else { self.offset_min },
+                "days": days,
+                "action": self.action,
+                "bri": bri,
+                "scene_id": scene_id,
+                "fade_min": self.fade_min,
+            }));
+        }
         Ok(json!({
             "cmd": "schedule_create",
             "name": name,

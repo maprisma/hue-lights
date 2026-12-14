@@ -811,6 +811,7 @@ enum Message {
     // Schedules
     StartSchedule,
     StartScheduleFor(String, String, String),
+    EditSchedule(String),
     CancelSchedule,
     ScheduleName(String),
     ScheduleToggleTargetPicker,
@@ -3402,9 +3403,10 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                 .push(button::standard(tr("Cancel")).on_press(Message::ScheduleConfirmDelete(None)))
                 .push(button::destructive(tr("Delete")).on_press(Message::ScheduleDelete(id)));
         } else {
-            foot = foot.push(
-                button::destructive(tr("Delete")).on_press(Message::ScheduleConfirmDelete(Some(id))),
-            );
+            let edit_id = id.clone();
+            foot = foot
+                .push(button::standard(tr("Edit")).on_press(Message::EditSchedule(edit_id)))
+                .push(button::destructive(tr("Delete")).on_press(Message::ScheduleConfirmDelete(Some(id))));
         }
 
         container(column![head, dim(meta), foot].spacing(6))
@@ -3415,8 +3417,9 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
     }
 
     fn schedule_builder<'a>(&'a self, draft: &'a ScheduleDraft) -> Element<'a, Message> {
+        let heading = if draft.editing_id.is_some() { tr("Edit") } else { tr("+ New schedule") };
         let mut form = column![
-            text::heading(tr("+ New schedule")),
+            text::heading(heading),
             text_input(tr("Name (optional)"), &draft.name).on_input(Message::ScheduleName),
         ]
         .spacing(8);
@@ -3453,7 +3456,11 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
         }
 
         // Trigger kind pills (local PC schedules support clock time only; Bridge supports solar too)
-        let local_mode = self.schedule_mode == "local";
+        let local_mode = draft
+            .editing_source
+            .as_deref()
+            .map(|s| s == "local")
+            .unwrap_or(self.schedule_mode == "local");
         let effective_trigger = if local_mode { "time" } else { draft.trigger_kind.as_str() };
         if !local_mode {
             let trigger_pills: Vec<Element<Message>> = [
@@ -5136,6 +5143,12 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                 self.open_light_drawer = None;
                 self.schedule_draft = Some(ScheduleDraft::new(Some(TargetOption { kind, id, label: name })));
             }
+            Message::EditSchedule(id) => {
+                if let Some(sch) = list(&self.stats, "schedules").iter().find(|v| s(v, "id") == id) {
+                    self.schedule_draft = Some(ScheduleDraft::from_schedule(sch, &self.stats));
+                    self.confirm_delete_schedule = None;
+                }
+            }
             Message::CancelSchedule => {
                 self.schedule_draft = None;
             }
@@ -5190,6 +5203,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
             Message::ScheduleBri(bri) => {
                 if let Some(d) = &mut self.schedule_draft {
                     d.bri = bri.clamp(1, 100);
+                    d.bri_unset = false;
                 }
             }
             Message::ScheduleFade(fade) => {
@@ -5199,7 +5213,12 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
             }
             Message::ScheduleSave => {
                 if let Some(d) = &mut self.schedule_draft {
-                    if self.schedule_mode == "local" {
+                    let is_local = d
+                        .editing_source
+                        .as_deref()
+                        .map(|s| s == "local")
+                        .unwrap_or(self.schedule_mode == "local");
+                    if is_local {
                         d.trigger_kind = "time".into();
                     }
                     match d.to_command() {
