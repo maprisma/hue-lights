@@ -1297,7 +1297,51 @@ def _pick_schedule_script_id(resources):
     return best or DEFAULT_SCHEDULE_SCRIPT_ID
 
 
-def parse_schedules(resources, rooms=None):
+def _theme_action_body(theme, light=None, for_bridge=False):
+    """Build a CLIP v2 light action dict for a Light Theme (brightness + mirek/xy + optional local effect)."""
+    body = {
+        "on": {"on": True},
+        "dimming": {"brightness": round(clamp(float(theme.get("bri", 80)), 1.0, 100.0), 1)},
+    }
+    if theme.get("mirek") is not None and (light is None or light.get("supports_ct", True)):
+        m_min = light.get("mirek_min", 153) if isinstance(light, dict) else 153
+        m_max = light.get("mirek_max", 500) if isinstance(light, dict) else 500
+        m = int(round(clamp(float(theme["mirek"]), float(m_min), float(m_max))))
+        body["color_temperature"] = {"mirek": m}
+    elif light is None or light.get("supports_color", True):
+        xy = hex_to_xy(theme.get("hex"))
+        if xy is not None:
+            body["color"] = {"xy": {"x": xy[0], "y": xy[1]}}
+    if not for_bridge:
+        eff = theme.get("effect") or "no_effect"
+        avail = (light.get("available_effects") or []) if isinstance(light, dict) else []
+        if eff == "no_effect" or eff in avail:
+            body["effects"] = {"effect": eff}
+    return body
+
+
+def _match_theme_from_action(bri, mirek, xy, themes):
+    """Match parsed (bri, mirek, xy) from a bridge schedule action back to a known Light Theme ID."""
+    if bri is None or (mirek is None and xy is None):
+        return ""
+    pool = themes if isinstance(themes, list) and themes else BUILTIN_THEMES
+    for t in pool:
+        if not isinstance(t, dict) or not t.get("id"):
+            continue
+        tbri = int(round(clamp(float(t.get("bri", 80)), 1.0, 100.0)))
+        if abs(tbri - bri) > 1:
+            continue
+        if mirek is not None and t.get("mirek") is not None:
+            if abs(int(round(float(t["mirek"]))) - mirek) <= 2:
+                return str(t["id"])
+        elif xy is not None and t.get("mirek") is None:
+            txy = hex_to_xy(t.get("hex"))
+            if txy is not None and abs(txy[0] - xy[0]) <= 0.015 and abs(txy[1] - xy[1]) <= 0.015:
+                return str(t["id"])
+    return ""
+
+
+def parse_schedules(resources, rooms=None, themes=None):
     """Parse CLIP v2 behavior_script + behavior_instance entries into (schedules, script_id)."""
     if not isinstance(resources, list):
         return [], DEFAULT_SCHEDULE_SCRIPT_ID
@@ -1353,6 +1397,14 @@ def parse_schedules(resources, rooms=None):
             continue
         raw_days = when.get("recurrence_days") if isinstance(when.get("recurrence_days"), list) else when_ext.get("recurrence_days")
         days = _normalize_days(raw_days)
+        end_time_str = ""
+        end_at = when_ext.get("end_at") if isinstance(when_ext.get("end_at"), dict) else {}
+        end_tp = end_at.get("time_point") if isinstance(end_at.get("time_point"), dict) else {}
+        if end_tp.get("type") == "time":
+            et = end_tp.get("time") if isinstance(end_tp.get("time"), dict) else {}
+            eh = int(round(finite(et.get("hour", 0), 0.0, 0.0, 23.0)))
+            em = int(round(finite(et.get("minute", 0), 0.0, 0.0, 59.0)))
+            end_time_str = "%02d:%02d" % (eh, em)
 
         # Target (check explicit items before group so single-light schedules keep target_kind="light")
         target_kind, target_id = "", ""
@@ -1389,7 +1441,8 @@ def parse_schedules(resources, rooms=None):
             continue
 
         # Action & fade
-        action, bri, scene_id = "on", None, ""
+        action, bri, scene_id, theme_id = "on", None, "", ""
+        parsed_mirek, parsed_xy = None, None
         fade_min = 0
         for fkey in ("fade_in_duration", "fade_out_duration", "duration"):
             fobj = cfg.get(fkey)
@@ -1432,6 +1485,19 @@ def parse_schedules(resources, rooms=None):
                             b = finite(dim_obj.get("brightness"), None, 1.0, 100.0)
                             if b is not None:
                                 bri = int(round(b))
+                        if action == "on":
+                            ct_obj = act.get("color_temperature")
+                            if isinstance(ct_obj, dict) and ct_obj.get("mirek") is not None and not isinstance(ct_obj.get("mirek"), bool):
+                                mv = finite(ct_obj.get("mirek"), None, 153.0, 500.0)
+                                if mv is not None:
+                                    parsed_mirek = int(round(mv))
+                            col_obj = act.get("color")
+                            xy_obj = col_obj.get("xy") if isinstance(col_obj, dict) else None
+                            if isinstance(xy_obj, dict):
+                                xv = finite(xy_obj.get("x"), None, 0.0, 1.0)
+                                yv = finite(xy_obj.get("y"), None, 0.0, 1.0)
+                                if xv is not None and yv is not None:
+                                    parsed_xy = (xv, yv)
                         break
                     if isinstance(dim_obj, dict) and dim_obj.get("brightness") is not None and not isinstance(dim_obj.get("brightness"), bool):
                         b = finite(dim_obj.get("brightness"), None, 1.0, 100.0)
@@ -1457,6 +1523,11 @@ def parse_schedules(resources, rooms=None):
                     break
         if not matched_what and cfg.get("end_state") == "turn_off":
             action = "off"
+        if action == "on" and (parsed_mirek is not None or parsed_xy is not None):
+            matched_tid = _match_theme_from_action(bri, parsed_mirek, parsed_xy, themes)
+            if matched_tid:
+                action = "theme"
+                theme_id = matched_tid
 
         seen.add(sid)
         meta = res.get("metadata") if isinstance(res.get("metadata"), dict) else {}
@@ -1469,11 +1540,13 @@ def parse_schedules(resources, rooms=None):
             "target_name": names.get((target_kind, target_id), ""),
             "trigger_kind": trigger_kind,
             "time": time_str,
+            "end_time": end_time_str,
             "offset_min": offset_min,
             "days": days,
             "action": action,
             "bri": bri,
             "scene_id": scene_id,
+            "theme_id": theme_id,
             "fade_min": fade_min,
             "source": "bridge",
         })
@@ -1481,7 +1554,7 @@ def parse_schedules(resources, rooms=None):
     return schedules, script_id
 
 
-def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None, bridge_home_id=""):
+def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None, bridge_home_id="", themes=None):
     """Validate schedule_create inputs and build a CLIP v2 behavior_instance POST payload, or None."""
     if not isinstance(cmd, dict):
         return None
@@ -1533,13 +1606,22 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None
     days = [d for d in DAY_ORDER if d in seen_days]
 
     action = cmd.get("action")
-    if action not in ("on", "off", "scene"):
+    if action not in ("on", "off", "scene", "theme"):
         return None
     bri = None
     scene_id = ""
+    theme_obj = None
     if action == "scene":
         scene_id = cmd.get("scene_id")
         if not valid_uuid(scene_id):
+            return None
+    elif action == "theme":
+        tid = cmd.get("theme_id")
+        pool = themes if isinstance(themes, list) and themes else BUILTIN_THEMES
+        if not isinstance(tid, str) or not tid:
+            return None
+        theme_obj = next((t for t in pool if isinstance(t, dict) and t.get("id") == tid), None)
+        if theme_obj is None:
             return None
     elif action == "on":
         raw_bri = cmd.get("bri")
@@ -1550,6 +1632,14 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None
             if b is None:
                 return None
             bri = int(round(b))
+
+    raw_end_time = cmd.get("end_time") if trigger_kind == "time" else ""
+    end_time_point = None
+    if raw_end_time is not None and raw_end_time != "":
+        ehm = _parse_hhmm(raw_end_time)
+        if ehm is None or ehm == hm:
+            return None
+        end_time_point = {"type": "time", "time": {"hour": ehm[0], "minute": ehm[1]}}
 
     raw_fade = cmd.get("fade_min", 0)
     if raw_fade is None:
@@ -1570,12 +1660,18 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None
     # - where[0] always requires "group" (room, zone, or bridge_home); single-light targets add "items"
     # - what[0] always requires "group" plus either "recall" (scene) or "actions" (per-light on/dimming)
     room_list = rooms if isinstance(rooms, list) else []
+    light_map = {}
+    for r in room_list:
+        if isinstance(r, dict):
+            for l in r.get("lights") or []:
+                if isinstance(l, dict) and valid_uuid(l.get("id")):
+                    light_map[l["id"]] = l
     group = None
     light_ids = []
     if target_kind in ("room", "zone"):
         group = {"rid": target_id, "rtype": target_kind}
         where = [{"group": group}]
-        if action in ("on", "off"):
+        if action in ("on", "off", "theme"):
             for r in room_list:
                 if isinstance(r, dict) and r.get("id") == target_id and r.get("kind") == target_kind:
                     for l in r.get("lights") or []:
@@ -1613,6 +1709,14 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None
 
     if action == "scene":
         what = [{"group": group, "recall": {"rid": scene_id, "rtype": "scene"}}]
+    elif action == "theme":
+        what = [{
+            "group": group,
+            "actions": [
+                {"target": {"rid": lid, "rtype": "light"}, "action": _theme_action_body(theme_obj, light_map.get(lid), for_bridge=True)}
+                for lid in light_ids
+            ],
+        }]
     else:
         act = {"on": {"on": action == "on"}}
         if action == "on" and bri is not None:
@@ -1623,6 +1727,8 @@ def build_schedule_payload(cmd, script_id=DEFAULT_SCHEDULE_SCRIPT_ID, rooms=None
         }]
 
     when_extended = {"start_at": {"time_point": time_point}}
+    if end_time_point is not None:
+        when_extended["end_at"] = {"time_point": end_time_point}
     if days:
         when_extended["recurrence_days"] = [DAY_SHORT_TO_FULL[d] for d in days]
 
@@ -2074,6 +2180,13 @@ def validate_local_schedule(raw):
     hm = _parse_hhmm(raw.get("time"))
     if hm is None:
         return None
+    raw_end = raw.get("end_time")
+    end_time = ""
+    if raw_end is not None and raw_end != "":
+        ehm = _parse_hhmm(raw_end)
+        if ehm is None:
+            return None
+        end_time = "%02d:%02d" % ehm
     raw_days = raw.get("days", [])
     if raw_days is None:
         raw_days = []
@@ -2092,13 +2205,18 @@ def validate_local_schedule(raw):
             return None
     days = [d for d in DAY_ORDER if d in seen_days]
     action = raw.get("action")
-    if action not in ("on", "off", "scene"):
+    if action not in ("on", "off", "scene", "theme"):
         return None
     bri = None
     scene_id = ""
+    theme_id = ""
     if action == "scene":
         scene_id = raw.get("scene_id")
         if not _valid_fp_resource_id(scene_id):
+            return None
+    elif action == "theme":
+        theme_id = raw.get("theme_id")
+        if not isinstance(theme_id, str) or THEME_ID_RE.match(theme_id) is None:
             return None
     elif action == "on":
         raw_bri = raw.get("bri")
@@ -2120,6 +2238,9 @@ def validate_local_schedule(raw):
     last_fired = raw.get("last_fired")
     if not isinstance(last_fired, str) or len(last_fired) > 16:
         last_fired = ""
+    last_end_fired = raw.get("last_end_fired")
+    if not isinstance(last_end_fired, str) or len(last_end_fired) > 16:
+        last_end_fired = ""
     out = {
         "id": sid,
         "name": name,
@@ -2129,16 +2250,20 @@ def validate_local_schedule(raw):
         "target_name": target_name,
         "trigger_kind": "time",
         "time": "%02d:%02d" % hm,
+        "end_time": end_time,
         "offset_min": 0,
         "days": days,
         "action": action,
         "bri": bri,
         "scene_id": scene_id,
+        "theme_id": theme_id,
         "fade_min": int(round(fade)),
         "source": "local",
     }
     if last_fired:
         out["last_fired"] = last_fired
+    if last_end_fired:
+        out["last_end_fired"] = last_end_fired
     return out
 
 
@@ -4212,17 +4337,19 @@ def update_local_schedules(mutator):
     return _with_local_schedules_lock(_run)
 
 
-def claim_local_schedule_bucket(sid, bucket):
+def claim_local_schedule_bucket(sid, bucket, field="last_fired"):
     """Cross-process deduplication for local schedules using an exclusive flock + persisted last_fired.
     Fails closed (returns False) on lock, symlink, missing-file, or persistence errors so two
     helper instances can never double-fire the same minute."""
+    if field not in ("last_fired", "last_end_fired"):
+        return False
     def _claim():
         data = load_local_schedules()
         for sched in data["schedules"]:
             if sched["id"] == sid:
-                if sched.get("last_fired") == bucket:
+                if sched.get(field) == bucket:
                     return False
-                sched["last_fired"] = bucket
+                sched[field] = bucket
                 save_local_schedules(data)
                 return True
         return False
@@ -5609,7 +5736,7 @@ class Hue:
             annotate_motion_aware_lights(rooms, motion_areas)
             sensors = parse_sensors(data["data"])
             sensor_svc_owners = _extract_sensor_service_owners(data["data"])
-            schedules, script_id = parse_schedules(data["data"], rooms)
+            schedules, script_id = parse_schedules(data["data"], rooms, themes=BUILTIN_THEMES + self.custom_themes)
             entertainment_areas = parse_entertainment_areas(data["data"])
             light_to_ent = _extract_light_entertainment_services(data["data"])
             with self.lock:
@@ -6010,6 +6137,7 @@ class Hue:
         else:
             year, month, day, hour, minute, wday = now
         day_short = DAY_ORDER[int(wday) % 7]
+        prev_day_short = DAY_ORDER[(int(wday) - 1) % 7]
         hhmm = "%02d:%02d" % (int(hour), int(minute))
         bucket = "%04d-%02d-%02d %02d:%02d" % (int(year), int(month), int(day), int(hour), int(minute))
 
@@ -6022,74 +6150,146 @@ class Hue:
             for sched in self.local_schedules:
                 if not sched.get("enabled"):
                     continue
-                if sched.get("trigger_kind", "time") != "time" or sched.get("time") != hhmm:
+                if sched.get("trigger_kind", "time") != "time":
                     continue
                 days = sched.get("days") or []
-                if days and day_short not in days:
-                    continue
                 sid = sched["id"]
-                if self._local_sched_fired.get(sid) == bucket or sched.get("last_fired") == bucket:
-                    self._local_sched_fired[sid] = bucket
-                    continue
-                # Verify the target can be queued before claiming the minute on disk.
                 action = sched.get("action")
-                dispatch_ready = False
-                if action == "scene":
-                    scene_id = sched.get("scene_id", "")
-                    dispatch_ready = valid_uuid(scene_id) and self.may_queue("scene", scene_id)
-                else:
-                    tkind = sched.get("target_kind")
-                    tid = sched.get("target_id")
-                    if tkind == "light":
-                        dispatch_ready = self.may_queue("light", tid)
-                    elif tkind in ("room", "zone"):
-                        for room in self.rooms:
-                            if room["kind"] == tkind and room["id"] == tid:
-                                if valid_uuid(room.get("grouped_light")):
-                                    dispatch_ready = self.may_queue("grouped_light", room["grouped_light"])
+                tkind = sched.get("target_kind")
+                tid = sched.get("target_id")
+
+                # 1. Start trigger
+                if sched.get("time") == hhmm and (not days or day_short in days):
+                    if self._local_sched_fired.get(sid) == bucket or sched.get("last_fired") == bucket:
+                        self._local_sched_fired[sid] = bucket
+                    else:
+                        dispatch_ready = False
+                        theme_obj = None
+                        if action == "scene":
+                            scene_id = sched.get("scene_id", "")
+                            dispatch_ready = valid_uuid(scene_id) and self.may_queue("scene", scene_id)
+                        elif action == "theme":
+                            th_id = sched.get("theme_id", "")
+                            theme_obj = next((t for t in (BUILTIN_THEMES + self.custom_themes) if t["id"] == th_id), None)
+                            if theme_obj is not None:
+                                if tkind == "light":
+                                    dispatch_ready = self.may_queue("light", tid)
+                                elif tkind in ("room", "zone"):
+                                    for room in self.rooms:
+                                        if room["kind"] == tkind and room["id"] == tid:
+                                            dispatch_ready = any(self.may_queue("light", l["id"]) for l in room["lights"])
+                                            break
+                        else:
+                            if tkind == "light":
+                                dispatch_ready = self.may_queue("light", tid)
+                            elif tkind in ("room", "zone"):
+                                for room in self.rooms:
+                                    if room["kind"] == tkind and room["id"] == tid:
+                                        if valid_uuid(room.get("grouped_light")):
+                                            dispatch_ready = self.may_queue("grouped_light", room["grouped_light"])
+                                        else:
+                                            dispatch_ready = any(self.may_queue("light", l["id"]) for l in room["lights"])
+                                        break
+                        if dispatch_ready:
+                            if not claim_local_schedule_bucket(sid, bucket, field="last_fired"):
+                                sched["last_fired"] = bucket
+                                self._local_sched_fired[sid] = bucket
+                            else:
+                                ok = False
+                                if action == "scene":
+                                    scene_id = sched.get("scene_id", "")
+                                    if valid_uuid(scene_id) and self.may_queue("scene", scene_id):
+                                        recall = {"action": "active"}
+                                        if sched.get("fade_min", 0) > 0:
+                                            recall["duration"] = int(sched["fade_min"]) * 60000
+                                        self.pending[("scene", scene_id)] = {"recall": recall}
+                                        self.refresh_hold_until = 0
+                                        ok = True
+                                elif action == "theme" and theme_obj is not None:
+                                    if tkind == "light":
+                                        light = next((l for r in self._all_rooms() for l in r["lights"] if l["id"] == tid), None)
+                                        body = _theme_action_body(theme_obj, light, for_bridge=False)
+                                        if sched.get("fade_min", 0) > 0:
+                                            body["dynamics"] = {"duration": int(sched["fade_min"]) * 60000}
+                                        ok = self.queue("light", tid, body, from_rule=True)
+                                    elif tkind in ("room", "zone"):
+                                        for room in self.rooms:
+                                            if room["kind"] == tkind and room["id"] == tid:
+                                                for light in room["lights"]:
+                                                    body = _theme_action_body(theme_obj, light, for_bridge=False)
+                                                    if sched.get("fade_min", 0) > 0:
+                                                        body["dynamics"] = {"duration": int(sched["fade_min"]) * 60000}
+                                                    if self.queue("light", light["id"], body, from_rule=True):
+                                                        ok = True
+                                                break
                                 else:
-                                    dispatch_ready = any(self.may_queue("light", l["id"]) for l in room["lights"])
-                                break
-                if not dispatch_ready:
-                    continue
-                if not claim_local_schedule_bucket(sid, bucket):
-                    sched["last_fired"] = bucket
-                    self._local_sched_fired[sid] = bucket
-                    continue
-                ok = False
-                if action == "scene":
-                    scene_id = sched.get("scene_id", "")
-                    if valid_uuid(scene_id) and self.may_queue("scene", scene_id):
-                        recall = {"action": "active"}
-                        if sched.get("fade_min", 0) > 0:
-                            recall["duration"] = int(sched["fade_min"]) * 60000
-                        self.pending[("scene", scene_id)] = {"recall": recall}
-                        self.refresh_hold_until = 0
-                        ok = True
-                else:
-                    body = {"on": {"on": action == "on"}}
-                    if action == "on" and sched.get("bri") is not None:
-                        body["dimming"] = {"brightness": round(clamp(float(sched["bri"]), 1.0, 100.0), 1)}
-                    if sched.get("fade_min", 0) > 0:
-                        body["dynamics"] = {"duration": int(sched["fade_min"]) * 60000}
-                    tkind = sched.get("target_kind")
-                    tid = sched.get("target_id")
-                    if tkind == "light":
-                        ok = self.queue("light", tid, body, from_rule=True)
-                    elif tkind in ("room", "zone"):
-                        for room in self.rooms:
-                            if room["kind"] == tkind and room["id"] == tid:
-                                if valid_uuid(room.get("grouped_light")):
-                                    ok = self.queue("grouped_light", room["grouped_light"], body, from_rule=True)
-                                else:
-                                    for light in room["lights"]:
-                                        if self.queue("light", light["id"], body, from_rule=True):
-                                            ok = True
-                                break
-                if ok:
-                    sched["last_fired"] = bucket
-                    self._local_sched_fired[sid] = bucket
-                    fired += 1
+                                    body = {"on": {"on": action == "on"}}
+                                    if action == "on" and sched.get("bri") is not None:
+                                        body["dimming"] = {"brightness": round(clamp(float(sched["bri"]), 1.0, 100.0), 1)}
+                                    if sched.get("fade_min", 0) > 0:
+                                        body["dynamics"] = {"duration": int(sched["fade_min"]) * 60000}
+                                    if tkind == "light":
+                                        ok = self.queue("light", tid, body, from_rule=True)
+                                    elif tkind in ("room", "zone"):
+                                        for room in self.rooms:
+                                            if room["kind"] == tkind and room["id"] == tid:
+                                                if valid_uuid(room.get("grouped_light")):
+                                                    ok = self.queue("grouped_light", room["grouped_light"], body, from_rule=True)
+                                                else:
+                                                    for light in room["lights"]:
+                                                        if self.queue("light", light["id"], body, from_rule=True):
+                                                            ok = True
+                                                break
+                                if ok:
+                                    sched["last_fired"] = bucket
+                                    self._local_sched_fired[sid] = bucket
+                                    fired += 1
+
+                # 2. Optional end-time turn-off trigger (overnight end < start checks previous day)
+                end_hhmm = sched.get("end_time") or ""
+                start_hhmm = sched.get("time") or ""
+                end_day_ok = (not days) or ((prev_day_short in days) if (end_hhmm and start_hhmm and end_hhmm < start_hhmm) else (day_short in days))
+                if end_hhmm and end_hhmm != start_hhmm and end_hhmm == hhmm and action != "off" and end_day_ok:
+                    end_key = sid + ":end"
+                    if self._local_sched_fired.get(end_key) == bucket or sched.get("last_end_fired") == bucket:
+                        self._local_sched_fired[end_key] = bucket
+                    else:
+                        end_ready = False
+                        if tkind == "light":
+                            end_ready = self.may_queue("light", tid)
+                        elif tkind in ("room", "zone"):
+                            for room in self.rooms:
+                                if room["kind"] == tkind and room["id"] == tid:
+                                    if valid_uuid(room.get("grouped_light")):
+                                        end_ready = self.may_queue("grouped_light", room["grouped_light"])
+                                    else:
+                                        end_ready = any(self.may_queue("light", l["id"]) for l in room["lights"])
+                                    break
+                        if end_ready:
+                            if not claim_local_schedule_bucket(sid, bucket, field="last_end_fired"):
+                                sched["last_end_fired"] = bucket
+                                self._local_sched_fired[end_key] = bucket
+                            else:
+                                off_body = {"on": {"on": False}}
+                                if sched.get("fade_min", 0) > 0:
+                                    off_body["dynamics"] = {"duration": int(sched["fade_min"]) * 60000}
+                                ok_end = False
+                                if tkind == "light":
+                                    ok_end = self.queue("light", tid, off_body, from_rule=True)
+                                elif tkind in ("room", "zone"):
+                                    for room in self.rooms:
+                                        if room["kind"] == tkind and room["id"] == tid:
+                                            if valid_uuid(room.get("grouped_light")):
+                                                ok_end = self.queue("grouped_light", room["grouped_light"], off_body, from_rule=True)
+                                            else:
+                                                for light in room["lights"]:
+                                                    if self.queue("light", light["id"], off_body, from_rule=True):
+                                                        ok_end = True
+                                            break
+                                if ok_end:
+                                    sched["last_end_fired"] = bucket
+                                    self._local_sched_fired[end_key] = bucket
+                                    fired += 1
         if fired:
             self.emit()
             self.wake.set()
@@ -6825,7 +7025,11 @@ class Hue:
                         self.emit()
                         return
                     if cmd.get("action") == "scene" and not self.known("scene", cmd.get("scene_id")):
-                        self.error = "Schedule could not be saved (unknown scene)."
+                        self.set_error("", "Schedule could not be saved (unknown scene).")
+                        self.emit()
+                        return
+                    if cmd.get("action") == "theme" and not any(t["id"] == cmd.get("theme_id") for t in (BUILTIN_THEMES + self.custom_themes)):
+                        self.set_error("", "Schedule could not be saved (invalid settings).")
                         self.emit()
                         return
                     if len(self.local_schedules) >= MAX_LOCAL_SCHEDULES:
@@ -6841,11 +7045,13 @@ class Hue:
                         "target_name": self._target_name(cmd.get("target_kind"), cmd.get("target_id")) or cmd.get("target_name", ""),
                         "trigger_kind": "time",
                         "time": cmd.get("time"),
+                        "end_time": cmd.get("end_time", ""),
                         "offset_min": 0,
                         "days": cmd.get("days", []),
                         "action": cmd.get("action"),
                         "bri": cmd.get("bri"),
                         "scene_id": cmd.get("scene_id", ""),
+                        "theme_id": cmd.get("theme_id", ""),
                         "fade_min": cmd.get("fade_min", 0),
                         "source": "local",
                     }
@@ -6883,6 +7089,7 @@ class Hue:
                         getattr(self, "schedule_script_id", DEFAULT_SCHEDULE_SCRIPT_ID),
                         rooms=self.rooms,
                         bridge_home_id=getattr(self, "bridge_home_id", ""),
+                        themes=BUILTIN_THEMES + self.custom_themes,
                     )
                     if payload is None:
                         self.set_error("", "Schedule could not be saved (invalid settings).")
@@ -6914,11 +7121,13 @@ class Hue:
                         "target_name": self._target_name(cmd.get("target_kind"), cmd.get("target_id")) or cmd.get("target_name", ""),
                         "trigger_kind": "time",
                         "time": cmd.get("time"),
+                        "end_time": cmd.get("end_time", ""),
                         "offset_min": 0,
                         "days": cmd.get("days", []),
                         "action": cmd.get("action"),
                         "bri": cmd.get("bri"),
                         "scene_id": cmd.get("scene_id", ""),
+                        "theme_id": cmd.get("theme_id", ""),
                         "fade_min": cmd.get("fade_min", 0),
                         "source": "local",
                     }
@@ -6928,13 +7137,16 @@ class Hue:
                         self.emit()
                         return
                     time_changed = local_target.get("time") != sched["time"]
+                    end_changed = (local_target.get("end_time") or "") != (sched.get("end_time") or "")
                     def _upd_sched(data):
                         for i, s in enumerate(data["schedules"]):
                             if s["id"] == sid:
+                                updated = dict(sched)
                                 if not time_changed and s.get("last_fired"):
-                                    data["schedules"][i] = dict(sched, last_fired=s["last_fired"])
-                                else:
-                                    data["schedules"][i] = sched
+                                    updated["last_fired"] = s["last_fired"]
+                                if not end_changed and s.get("last_end_fired"):
+                                    updated["last_end_fired"] = s["last_end_fired"]
+                                data["schedules"][i] = updated
                                 return True
                         return False
                     merged = update_local_schedules(_upd_sched)
@@ -6942,6 +7154,8 @@ class Hue:
                     self.local_schedules = merged["schedules"]
                     if time_changed:
                         self._local_sched_fired.pop(sid, None)
+                    if end_changed:
+                        self._local_sched_fired.pop(sid + ":end", None)
                     self._rebuild_schedules()
                     handled_local = True
                 else:
@@ -6975,6 +7189,7 @@ class Hue:
                         getattr(self, "schedule_script_id", DEFAULT_SCHEDULE_SCRIPT_ID),
                         rooms=self.rooms,
                         bridge_home_id=getattr(self, "bridge_home_id", ""),
+                        themes=BUILTIN_THEMES + self.custom_themes,
                     )
                     if payload is None:
                         self.set_error("", "Schedule could not be saved (invalid settings).")

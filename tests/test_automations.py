@@ -512,6 +512,31 @@ class ScheduleTests(Base):
         # Room with no lights cannot build on/off action payload
         self.assertIsNone(hue.build_schedule_payload(cmd, fallback, rooms=[]))
 
+        # Light Theme + end_time round-trip on bridge payload
+        theme_cmd = {
+            "cmd": "schedule_create",
+            "name": "Reading Window",
+            "enabled": True,
+            "target_kind": "light",
+            "target_id": L1,
+            "trigger_kind": "time",
+            "time": "19:00",
+            "end_time": "23:00",
+            "days": ["mon", "wed"],
+            "action": "theme",
+            "theme_id": "reading",
+        }
+        theme_payload = hue.build_schedule_payload(theme_cmd, fallback, rooms=rooms, themes=hue.BUILTIN_THEMES)
+        self.assertIsNotNone(theme_payload)
+        self.assertEqual(theme_payload["configuration"]["when_extended"]["end_at"]["time_point"], {"type": "time", "time": {"hour": 23, "minute": 0}})
+        parsed_theme, _ = hue.parse_schedules(resources + [dict(theme_payload, id=SCHED1)], rooms=rooms, themes=hue.BUILTIN_THEMES)
+        self.assertEqual(parsed_theme[0]["action"], "theme")
+        self.assertEqual(parsed_theme[0]["theme_id"], "reading")
+        self.assertEqual(parsed_theme[0]["time"], "19:00")
+        self.assertEqual(parsed_theme[0]["end_time"], "23:00")
+        self.assertIsNone(hue.build_schedule_payload(dict(theme_cmd, end_time="25:99"), fallback, rooms=rooms))
+        self.assertIsNone(hue.build_schedule_payload(dict(theme_cmd, theme_id="nonexistent"), fallback, rooms=rooms))
+
         # Invalid schedule_create inputs rejected
         self.assertIsNone(hue.build_schedule_payload(dict(cmd, time="25:00"), rooms=rooms))
         self.assertIsNone(hue.build_schedule_payload(dict(cmd, target_id="bad"), rooms=rooms))

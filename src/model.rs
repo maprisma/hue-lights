@@ -541,7 +541,13 @@ pub fn schedule_trigger_summary(sch: &Value) -> String {
         "sunset" => format_solar(&tr("Sunset"), offset),
         _ => {
             let t = j_str(sch, "time");
-            if t.is_empty() { "00:00".to_string() } else { t.to_string() }
+            let start = if t.is_empty() { "00:00" } else { t };
+            let end = j_str(sch, "end_time");
+            if end.is_empty() {
+                start.to_string()
+            } else {
+                format!("{start}–{end}")
+            }
         }
     };
     let days: Vec<String> = j_list(sch, "days")
@@ -569,6 +575,14 @@ pub fn schedule_action_summary(sch: &Value) -> String {
     match action {
         "off" => parts.push(tr("Off")),
         "scene" => parts.push(tr("Scene")),
+        "theme" => {
+            let tid = j_str(sch, "theme_id");
+            if tid.is_empty() {
+                parts.push(tr("Light themes"));
+            } else {
+                parts.push(format!("{}: {tid}", tr("Light themes")));
+            }
+        }
         _ => {
             if let Some(bri) = j_i64(sch, "bri") {
                 parts.push(format!("{} · {bri}%", tr("On")));
@@ -613,12 +627,14 @@ pub struct ScheduleDraft {
     pub target_picker_open: bool,
     pub trigger_kind: String, // "time" | "sunrise" | "sunset"
     pub time: String,         // "HH:MM"
+    pub end_time: String,     // optional "HH:MM"
     pub offset_min: i32,
     pub days: HashSet<String>,
-    pub action: String, // "on" | "off" | "scene"
+    pub action: String, // "on" | "off" | "scene" | "theme"
     pub bri: u8,
     pub scene_id: String,
     pub scene_name: String,
+    pub theme_id: String,
     pub fade_min: u16,
     pub error: Option<String>,
 }
@@ -640,12 +656,14 @@ impl ScheduleDraft {
             target_picker_open: false,
             trigger_kind: "time".into(),
             time: "07:00".into(),
+            end_time: String::new(),
             offset_min: 0,
             days: DAYS_ORDER.iter().map(|d| (*d).to_string()).collect(),
             action: "on".into(),
             bri: 80,
             scene_id: String::new(),
             scene_name: String::new(),
+            theme_id: String::new(),
             fade_min: 0,
             error: None,
         }
@@ -676,6 +694,7 @@ impl ScheduleDraft {
             "" => "07:00".to_string(),
             t => t.to_string(),
         };
+        let end_time = gstr(sch, "end_time").to_string();
         let offset_min = sch
             .get("offset_min")
             .and_then(|v| v.as_i64())
@@ -698,9 +717,11 @@ impl ScheduleDraft {
         let action = match gstr(sch, "action") {
             "off" => "off",
             "scene" => "scene",
+            "theme" => "theme",
             _ => "on",
         }
         .to_string();
+        let theme_id = gstr(sch, "theme_id").to_string();
         let raw_bri = sch.get("bri").and_then(|v| v.as_u64());
         let bri_unset = raw_bri.is_none();
         let bri = raw_bri
@@ -736,12 +757,14 @@ impl ScheduleDraft {
             target_picker_open: false,
             trigger_kind,
             time,
+            end_time,
             offset_min,
             days,
             action,
             bri,
             scene_id,
             scene_name,
+            theme_id,
             fade_min,
             error: None,
         }
@@ -776,7 +799,14 @@ impl ScheduleDraft {
         if self.trigger_kind == "time" && !valid_hhmm(&self.time) {
             return Err(tr("Invalid time (use HH:MM)"));
         }
+        let end_time = if self.trigger_kind == "time" { self.end_time.trim() } else { "" };
+        if !end_time.is_empty() && (!valid_hhmm(end_time) || end_time == self.time.trim()) {
+            return Err(tr("Invalid time (use HH:MM)"));
+        }
         if self.action == "scene" && self.scene_id.is_empty() {
+            return Err(tr("Choose a target first"));
+        }
+        if self.action == "theme" && self.theme_id.is_empty() {
             return Err(tr("Choose a target first"));
         }
         let days: Vec<&str> = DAYS_ORDER
@@ -801,6 +831,7 @@ impl ScheduleDraft {
             Value::Null
         };
         let scene_id = if self.action == "scene" { self.scene_id.as_str() } else { "" };
+        let theme_id = if self.action == "theme" { self.theme_id.as_str() } else { "" };
         if let Some(id) = &self.editing_id {
             return Ok(json!({
                 "cmd": "schedule_update",
@@ -810,11 +841,13 @@ impl ScheduleDraft {
                 "target_id": self.target_id,
                 "trigger_kind": self.trigger_kind,
                 "time": if self.trigger_kind == "time" { self.time.trim() } else { "" },
+                "end_time": end_time,
                 "offset_min": if self.trigger_kind == "time" { 0 } else { self.offset_min },
                 "days": days,
                 "action": self.action,
                 "bri": bri,
                 "scene_id": scene_id,
+                "theme_id": theme_id,
                 "fade_min": self.fade_min,
             }));
         }
@@ -825,11 +858,13 @@ impl ScheduleDraft {
             "target_id": self.target_id,
             "trigger_kind": self.trigger_kind,
             "time": if self.trigger_kind == "time" { self.time.trim() } else { "" },
+            "end_time": end_time,
             "offset_min": if self.trigger_kind == "time" { 0 } else { self.offset_min },
             "days": days,
             "action": self.action,
             "bri": bri,
             "scene_id": scene_id,
+            "theme_id": theme_id,
             "fade_min": self.fade_min,
         }))
     }

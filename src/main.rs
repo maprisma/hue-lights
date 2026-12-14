@@ -818,9 +818,12 @@ enum Message {
     SchedulePickTarget(String, String, String),
     ScheduleTriggerKind(String),
     ScheduleTime(String),
+    ScheduleEndTime(String),
     ScheduleOffsetDelta(i32),
     ScheduleToggleDay(String),
     ScheduleAction(String),
+    ScheduleTheme(String),
+    ScheduleScene(String, String),
     ScheduleBri(u8),
     ScheduleFade(u16),
     ScheduleSave,
@@ -3371,7 +3374,21 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             n => n.to_string(),
         };
         let trigger = schedule_trigger_summary(sch);
-        let action = schedule_action_summary(sch);
+        let action = if s(sch, "action") == "theme" {
+            let tid = s(sch, "theme_id");
+            let tname = list(&self.stats, "themes")
+                .iter()
+                .find(|t| s(t, "id") == tid)
+                .map(|t| s(t, "name"))
+                .unwrap_or(tid);
+            if tname.is_empty() {
+                schedule_action_summary(sch)
+            } else {
+                format!("{}: {tname}", tr("Light themes"))
+            }
+        } else {
+            schedule_action_summary(sch)
+        };
         let source = s(sch, "source");
 
         let mut head_left = row![text::heading(name)].spacing(8).align_y(Alignment::Center);
@@ -3477,7 +3494,7 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             form = form.push(column![dim(tr("Trigger")), flex_row(trigger_pills).row_spacing(6).column_spacing(6)].spacing(4));
         }
 
-        // Time or solar offset
+        // Time or solar offset (+ optional end time)
         if effective_trigger == "time" {
             form = form.push(
                 row![
@@ -3485,9 +3502,13 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
                     space::horizontal(),
                     text_input("07:00", &draft.time)
                         .on_input(Message::ScheduleTime)
-                        .width(Length::Fixed(100.0)),
+                        .width(Length::Fixed(86.0)),
+                    dim("–"),
+                    text_input(tr("Optional HH:MM"), &draft.end_time)
+                        .on_input(Message::ScheduleEndTime)
+                        .width(Length::Fixed(108.0)),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center),
             );
         } else {
@@ -3523,9 +3544,30 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             .collect();
         form = form.push(column![dim(tr("Days")), flex_row(day_btns).row_spacing(4).column_spacing(4)].spacing(4));
 
-        // Action & brightness / scene
-        let mut action_opts: Vec<(&str, String)> = vec![("on", tr("On")), ("off", tr("Off"))];
-        if !draft.scene_id.is_empty() {
+        // Action & brightness / light theme / scene
+        let target_scenes: Vec<(String, String)> = if draft.target_kind == "room" || draft.target_kind == "zone" {
+            list(&self.stats, "rooms")
+                .iter()
+                .find(|r| s(r, "id") == draft.target_id && s(r, "kind") == draft.target_kind)
+                .map(|r| {
+                    list(r, "scenes")
+                        .iter()
+                        .filter_map(|sc| {
+                            let id = s(sc, "id");
+                            if id.is_empty() { None } else { Some((id.to_string(), s(sc, "name").to_string())) }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut action_opts: Vec<(&str, String)> = vec![
+            ("on", tr("On")),
+            ("off", tr("Off")),
+            ("theme", tr("Light themes")),
+        ];
+        if !target_scenes.is_empty() || !draft.scene_id.is_empty() {
             action_opts.push(("scene", tr("Scene")));
         }
         let action_pills: Vec<Element<Message>> = action_opts
@@ -3545,17 +3587,53 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
             .align_y(Alignment::Center),
         );
 
-        if draft.action == "scene" && !draft.scene_id.is_empty() {
-            let scene_lbl = if draft.scene_name.is_empty() {
-                draft.scene_id.clone()
-            } else {
-                draft.scene_name.clone()
-            };
-            form = form.push(
-                row![dim(tr("Scene")), space::horizontal(), text::body(scene_lbl)]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-            );
+        if draft.action == "theme" {
+            let themes = list(&self.stats, "themes");
+            let theme_pills: Vec<Element<Message>> = themes
+                .iter()
+                .filter_map(|t| {
+                    let tid = s(t, "id");
+                    if tid.is_empty() {
+                        return None;
+                    }
+                    let tname = s(t, "name").to_string();
+                    let active = draft.theme_id == tid;
+                    let b = if active { button::suggested(tname) } else { button::standard(tname) };
+                    Some(b.on_press(Message::ScheduleTheme(tid.to_string())).into())
+                })
+                .collect();
+            if !theme_pills.is_empty() {
+                form = form.push(
+                    column![dim(tr("Light themes")), flex_row(theme_pills).row_spacing(6).column_spacing(6)]
+                        .spacing(4),
+                );
+            }
+        } else if draft.action == "scene" {
+            if !target_scenes.is_empty() {
+                let scene_pills: Vec<Element<Message>> = target_scenes
+                    .into_iter()
+                    .map(|(sid, sname)| {
+                        let active = draft.scene_id == sid;
+                        let b = if active { button::suggested(sname.clone()) } else { button::standard(sname.clone()) };
+                        b.on_press(Message::ScheduleScene(sid, sname)).into()
+                    })
+                    .collect();
+                form = form.push(
+                    column![dim(tr("Scene")), flex_row(scene_pills).row_spacing(6).column_spacing(6)]
+                        .spacing(4),
+                );
+            } else if !draft.scene_id.is_empty() {
+                let scene_lbl = if draft.scene_name.is_empty() {
+                    draft.scene_id.clone()
+                } else {
+                    draft.scene_name.clone()
+                };
+                form = form.push(
+                    row![dim(tr("Scene")), space::horizontal(), text::body(scene_lbl)]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                );
+            }
         } else if draft.action == "on" {
             form = form.push(
                 row![
@@ -5167,6 +5245,8 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                     d.target_kind = kind;
                     d.target_id = id;
                     d.target_name = label;
+                    d.scene_id.clear();
+                    d.scene_name.clear();
                     d.target_picker_open = false;
                     d.error = None;
                 }
@@ -5180,6 +5260,12 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
             Message::ScheduleTime(t) => {
                 if let Some(d) = &mut self.schedule_draft {
                     d.time = t.chars().take(5).collect();
+                    d.error = None;
+                }
+            }
+            Message::ScheduleEndTime(t) => {
+                if let Some(d) = &mut self.schedule_draft {
+                    d.end_time = t.chars().take(5).collect();
                     d.error = None;
                 }
             }
@@ -5197,7 +5283,36 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
             }
             Message::ScheduleAction(act) => {
                 if let Some(d) = &mut self.schedule_draft {
-                    d.action = act;
+                    d.action = act.clone();
+                    if act == "theme" && d.theme_id.is_empty() {
+                        if let Some(first) = list(&self.stats, "themes").first() {
+                            d.theme_id = s(first, "id").to_string();
+                        }
+                    } else if act == "scene" && d.scene_id.is_empty() {
+                        if let Some(room) = list(&self.stats, "rooms")
+                            .iter()
+                            .find(|r| s(r, "id") == d.target_id && s(r, "kind") == d.target_kind)
+                        {
+                            if let Some(first) = list(room, "scenes").first() {
+                                d.scene_id = s(first, "id").to_string();
+                                d.scene_name = s(first, "name").to_string();
+                            }
+                        }
+                    }
+                    d.error = None;
+                }
+            }
+            Message::ScheduleTheme(tid) => {
+                if let Some(d) = &mut self.schedule_draft {
+                    d.theme_id = tid;
+                    d.error = None;
+                }
+            }
+            Message::ScheduleScene(sid, sname) => {
+                if let Some(d) = &mut self.schedule_draft {
+                    d.scene_id = sid;
+                    d.scene_name = sname;
+                    d.error = None;
                 }
             }
             Message::ScheduleBri(bri) => {
