@@ -734,6 +734,7 @@ struct HueLights<const WINDOW_MODE: bool = false> {
     shot_key: bool,
     corners: String,
     schedule_mode: String,
+    app_skin: String,
     skin: String,
     panel_icon: String,
     show_count: bool,
@@ -964,7 +965,7 @@ fn schedule_mode_setting() -> String {
 }
 
 fn skin_setting() -> String {
-    skin::normalize(read_pref(skin::KEY).as_ref().and_then(Value::as_str).unwrap_or("")).to_string()
+    skin::normalize_app(read_pref(skin::KEY).as_ref().and_then(Value::as_str)).to_string()
 }
 
 fn panel_icon_setting() -> String {
@@ -4396,16 +4397,16 @@ impl<const WINDOW_MODE: bool> HueLights<WINDOW_MODE> {
         };
         let mut page = column![padded_control(header), divider::horizontal::default()];
 
-        // App skin (6 fun skins)
+        // App skin (Follow Maprisma + 6 skins)
         page = page.push(setting(
             tr("App skin"),
             tr("Visual accent for cards and borders; Native keeps your desktop theme untouched."),
-            choice(skin::label(&self.skin, tr), self.skin_open, Message::ToggleSkin),
+            choice(skin::label(&self.app_skin, tr), self.skin_open, Message::ToggleSkin),
         ));
         if self.skin_open {
-            for skin in skin::SKINS {
+            for skin in skin::APP_SKINS {
                 let name = skin::label(skin, tr);
-                let label = if self.skin == skin { format!("✓ {name}") } else { name };
+                let label = if self.app_skin == skin { format!("✓ {name}") } else { name };
                 let row_inner: Element<Message> = if let Some(st) = skin::style(skin) {
                     row![swatch_sized(Some(st.accent), true, 10.0), text::body(label)]
                         .spacing(8)
@@ -4802,6 +4803,8 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
         look::solid(&mut core);
         if window_mode { core.set_header_title(TITLE.into()); }
         let start_size = window_start_size();
+        let app_skin = skin_setting();
+        let resolved_skin = skin::resolve_app_skin(Some(&app_skin)).to_string();
         let mut app = Self {
             core,
             window_mode,
@@ -4811,7 +4814,8 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
             ask_ai_enabled: ask_ai_setting(),
             corners: corners_setting(),
             schedule_mode: schedule_mode_setting(),
-            skin: skin_setting(),
+            app_skin,
+            skin: resolved_skin,
             panel_icon: panel_icon_setting(),
             show_count: show_count_setting(),
             font_scale: font_scale_setting(),
@@ -4974,7 +4978,9 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                     self.ask_ai_open = false;
                 }
                 self.schedule_mode = schedule_mode_setting();
-                let skin = skin_setting();
+                let app_skin = skin_setting();
+                self.app_skin = app_skin;
+                let skin = skin::resolve_app_skin(Some(&self.app_skin)).to_string();
                 let skin_changed = skin != self.skin;
                 if skin_changed {
                     self.skin = skin;
@@ -5012,7 +5018,12 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                 return Task::batch([theme_task, refresh_look]);
             }
             Message::LookRefreshed(changed) => {
-                if changed {
+                let skin = skin::resolve_app_skin(Some(&self.app_skin)).to_string();
+                let skin_changed = skin != self.skin;
+                if skin_changed {
+                    self.skin = skin;
+                }
+                if changed || skin_changed {
                     self.rebuild_cached_theme();
                     return self.apply_window_theme();
                 }
@@ -5669,10 +5680,11 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                 self.send(json!({"cmd": "schedule_mode", "mode": mode}));
             }
             Message::SetSkin(skin) => {
-                let skin = skin::normalize(&skin);
-                let value = (skin != "native").then(|| Value::from(skin));
+                let app_skin = skin::normalize_app(Some(&skin));
+                let value = (app_skin != skin::FOLLOW).then(|| Value::from(app_skin));
                 self.setting_error = write_pref(skin::KEY, value).is_err();
-                self.skin = skin.to_string();
+                self.app_skin = app_skin.to_string();
+                self.skin = skin::resolve_app_skin(Some(app_skin)).to_string();
                 self.skin_open = false;
                 self.rebuild_cached_theme();
                 if self.window_mode { return self.apply_window_theme(); }
