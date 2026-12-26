@@ -108,6 +108,7 @@ def main() -> None:
 
         for name, mode in (
             ('hue-lights.py', 0o644),
+            ('hue_platform.py', 0o644),
             ('hue_providers.py', 0o644),
             ('hue-ai.py', 0o644),
             ('hue-mcp.py', 0o755),

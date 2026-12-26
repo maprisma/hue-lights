@@ -431,7 +431,7 @@ class ProtocolLifecycleTests(_MCPTestBase):
             "params": {"protocolVersion": "2024-11-05"},
         })
         self.assertEqual(r1["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(r1["result"]["serverInfo"], {"name": "maprisma-hue-lights", "version": "0.5.6"})
+        self.assertEqual(r1["result"]["serverInfo"], {"name": "maprisma-hue-lights", "version": mcp_mod.SERVER_VERSION})
         self.assertIn("tools", r1["result"]["capabilities"])
         self.assertIn("resources", r1["result"]["capabilities"])
 
@@ -537,7 +537,8 @@ class ProtocolLifecycleTests(_MCPTestBase):
         self.assertEqual(lines[6], {"jsonrpc": "2.0", "id": 3, "result": {}})  # recovered cleanly!
 
     def test_subprocess_isolated_mode_and_cwd_independence(self):
-        self.assertTrue(os.access(MCP_SCRIPT, os.X_OK), "scripts/hue-mcp.py must be executable")
+        if os.name != "nt":
+            self.assertTrue(os.access(MCP_SCRIPT, os.X_OK), "scripts/hue-mcp.py must be executable")
         env = dict(os.environ)
         env["XDG_CONFIG_HOME"] = self._tmp.name
         payload = (
@@ -546,15 +547,16 @@ class ProtocolLifecycleTests(_MCPTestBase):
             + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n"
             + json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "hue_status", "arguments": {}}}) + "\n"
         )
-        proc = subprocess.run(
-            [sys.executable, "-I", MCP_SCRIPT],
-            input=payload,
-            text=True,
-            capture_output=True,
-            cwd="/tmp",
-            env=env,
-            timeout=10,
-        )
+        with tempfile.TemporaryDirectory() as unrelated_cwd:
+            proc = subprocess.run(
+                [sys.executable, "-I", MCP_SCRIPT],
+                input=payload,
+                text=True,
+                capture_output=True,
+                cwd=unrelated_cwd,
+                env=env,
+                timeout=10,
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out_lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
         self.assertEqual(len(out_lines), 3)

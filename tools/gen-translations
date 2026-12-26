@@ -6,6 +6,7 @@ root = Path(__file__).resolve().parent.parent
 catalogs = {}
 for code in ('en', 'de', 'fr', 'es', 'it', 'pt', 'nl', 'pl'):
     base = root / 'translations'
-    catalogs[code] = json.loads((base / f'{code}.json').read_text())
-    catalogs[code].update(json.loads((base / 'extra' / f'{code}.json').read_text()))
-(root / 'translations/bundled.json').write_text(json.dumps(catalogs, ensure_ascii=False, indent=2) + '\n')
+    catalogs[code] = json.loads((base / f'{code}.json').read_text(encoding='utf-8'))
+    catalogs[code].update(json.loads((base / 'extra' / f'{code}.json').read_text(encoding='utf-8')))
+with open(root / 'translations/bundled.json', 'w', encoding='utf-8', newline='\n') as fh:
+    fh.write(json.dumps(catalogs, ensure_ascii=False, indent=2) + '\n')

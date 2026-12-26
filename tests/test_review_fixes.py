@@ -107,6 +107,7 @@ class Fixes(unittest.TestCase):
 
 
 class FifoConfig(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "mkfifo"), "POSIX FIFO test")
     def test_fifo_config_does_not_block(self):
         directory = tempfile.mkdtemp()
         old = (hue.CONFIG_DIR, hue.CONFIG_PATH)

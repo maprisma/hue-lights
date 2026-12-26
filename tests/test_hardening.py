@@ -16,9 +16,20 @@ hue = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hue)
 
 
+def _openssl_exe():
+    exe = shutil.which("openssl")
+    if exe:
+        return exe
+    if os.name == "nt":
+        for cand in (r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\Git\mingw64\bin\openssl.exe"):
+            if os.path.isfile(cand):
+                return cand
+    return "openssl"
+
+
 def make_cert(directory):
     cert, key = os.path.join(directory, "c.pem"), os.path.join(directory, "k.pem")
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+    subprocess.run([_openssl_exe(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-subj", "/CN=001788FFFE5A3C21", "-keyout", key, "-out", cert],
                    check=True, capture_output=True)
     return cert, key
@@ -179,8 +190,8 @@ class ConfigTests(unittest.TestCase):
     def test_round_trip_private(self):
         hue.save_config(self.good)
         self.assertEqual(hue.load_config(), self.good)
-        self.assertEqual(os.stat(hue.CONFIG_PATH).st_mode & 0o777, 0o600)
-        self.assertEqual(os.stat(hue.CONFIG_DIR).st_mode & 0o777, 0o700)
+        self.assertTrue(hue._plat.is_private_path(hue.CONFIG_PATH))
+        self.assertTrue(hue._plat.is_private_path(hue.CONFIG_DIR, expect_dir=True))
         self.assertEqual([n for n in os.listdir(hue.CONFIG_DIR) if n.endswith(".tmp")], [])
 
     def test_permissive_existing_file_ends_private(self):
@@ -190,8 +201,8 @@ class ConfigTests(unittest.TestCase):
         os.chmod(hue.CONFIG_PATH, 0o644)
         os.chmod(hue.CONFIG_DIR, 0o755)
         hue.save_config(self.good)
-        self.assertEqual(os.stat(hue.CONFIG_PATH).st_mode & 0o777, 0o600)
-        self.assertEqual(os.stat(hue.CONFIG_DIR).st_mode & 0o777, 0o700)
+        self.assertTrue(hue._plat.is_private_path(hue.CONFIG_PATH))
+        self.assertTrue(hue._plat.is_private_path(hue.CONFIG_DIR, expect_dir=True))
 
     def test_predictable_tmp_symlink_not_followed(self):
         os.makedirs(hue.CONFIG_DIR, mode=0o700)
@@ -366,7 +377,7 @@ def make_ca_and_leaf(directory, cn, name="leaf"):
     ca_cert = os.path.join(directory, "ca.pem")
     if not os.path.exists(ca_cert):
         subprocess.run([
-            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            _openssl_exe(), "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-nodes", "-days", "2", "-subj", "/C=NL/O=Test Hue/CN=test-root-bridge",
             "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,digitalSignature,keyCertSign,cRLSign",
@@ -388,12 +399,12 @@ def make_ca_and_leaf(directory, cn, name="leaf"):
             f"subjectAltName=DNS:{cn}\n"
         )
     subprocess.run([
-        "openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        _openssl_exe(), "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
         "-nodes", "-subj", "/C=NL/O=Test Hue/CN=" + cn,
         "-keyout", leaf_key, "-out", leaf_csr,
     ], check=True, capture_output=True)
     subprocess.run([
-        "openssl", "x509", "-req", "-in", leaf_csr, "-CA", ca_cert, "-CAkey", ca_key,
+        _openssl_exe(), "x509", "-req", "-in", leaf_csr, "-CA", ca_cert, "-CAkey", ca_key,
         "-CAcreateserial", "-days", "2", "-extfile", leaf_ext, "-out", leaf_cert,
     ], check=True, capture_output=True)
     with open(ca_cert, "r", encoding="ascii") as fh:
@@ -418,7 +429,7 @@ class CertRotationTests(unittest.TestCase):
         cls.rogue_cert = os.path.join(cls.dir, "rogue.pem")
         cls.rogue_key = os.path.join(cls.dir, "rogue.key")
         subprocess.run([
-            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            _openssl_exe(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
             "-subj", "/CN=" + cls.bridge_id, "-keyout", cls.rogue_key, "-out", cls.rogue_cert,
         ], check=True, capture_output=True)
 

@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,7 +29,8 @@ hue = _load("hue_lights_prov_test", HUE_SCRIPT)
 
 class ProviderSecurityAndValidationTests(unittest.TestCase):
     def test_stdlib_only(self):
-        tree = ast.parse(open(PROV_SCRIPT, encoding="utf-8").read())
+        with open(PROV_SCRIPT, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
         imported = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -182,7 +184,7 @@ class ProviderManagerPersistenceTests(unittest.TestCase):
         self.assertNotEqual(saved["id"], "ha1")  # new devices get a fresh server-side ID
         cid = saved["id"]
         pfile = os.path.join(self.tmp, "providers.json")
-        self.assertEqual(stat.S_IMODE(os.stat(pfile).st_mode), 0o600)
+        self.assertTrue(prov._plat.is_private_path(pfile))
 
         mgr2 = prov.ProviderManager(self.tmp)
         _, _, _, _, plist = mgr2.snapshot_parts()
@@ -224,11 +226,14 @@ class ProviderManagerPersistenceTests(unittest.TestCase):
                 "pair_id": pid,
             })
 
-        # C5: Relaxed 0644 permissions on user-owned providers.json are repaired to 0600 without losing devices
-        os.chmod(pfile, 0o644)
+        # C5: Relaxed permissions on user-owned providers.json are repaired without losing devices
+        if os.name == "nt":
+            subprocess.run(["icacls", pfile, "/grant", "*S-1-1-0:(R)", "/Q"], check=True, capture_output=True)
+        else:
+            os.chmod(pfile, 0o644)
         mgr_repaired = prov.ProviderManager(self.tmp)
         self.assertEqual(len(mgr_repaired.connections), 2)
-        self.assertEqual(stat.S_IMODE(os.stat(pfile).st_mode), 0o600)
+        self.assertTrue(prov._plat.is_private_path(pfile))
         self.assertTrue(mgr_repaired.load_warning)
 
         # C5: Corrupt providers.json blocks save() so it is never silently wiped

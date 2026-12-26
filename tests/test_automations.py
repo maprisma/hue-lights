@@ -9,6 +9,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -319,7 +320,12 @@ class SseTests(Base):
     def test_open_sse_stream_enforces_tls_pin(self):
         cert = os.path.join(self.dir, "c.pem")
         key = os.path.join(self.dir, "k.pem")
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        openssl_bin = shutil.which("openssl") or (
+            r"C:\Program Files\Git\usr\bin\openssl.exe"
+            if os.name == "nt" and os.path.isfile(r"C:\Program Files\Git\usr\bin\openssl.exe")
+            else "openssl"
+        )
+        subprocess.run([openssl_bin, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=" + BRIDGE_ID, "-keyout", key, "-out", cert],
                        check=True, capture_output=True)
         with open(cert, "rb") as fh:
@@ -633,7 +639,7 @@ class RuleEngineTests(Base):
         r = self.make_rule(mirror_off=True, match_bri=True)
         h.handle({"cmd": "rule_save", "rule": r})
         self.assertEqual(len(h.rules), 1)
-        self.assertEqual(os.stat(os.path.join(hue.CONFIG_DIR, "rules.json")).st_mode & 0o777, 0o600)
+        self.assertTrue(hue._plat.is_private_path(os.path.join(hue.CONFIG_DIR, "rules.json")))
 
         # L1 turns on at bri 72 via SSE -> L2 turns on at bri 72
         ev_on = "data: " + json.dumps([{"type": "update", "data": [
@@ -947,7 +953,7 @@ class LightThemeTests(Base):
         tid = h.custom_themes[0]["id"]
         self.assertFalse(h.custom_themes[0]["built_in"])
         self.assertEqual(len(h.snapshot()["themes"]), 9)
-        self.assertEqual(os.stat(os.path.join(hue.CONFIG_DIR, "themes.json")).st_mode & 0o777, 0o600)
+        self.assertTrue(hue._plat.is_private_path(os.path.join(hue.CONFIG_DIR, "themes.json")))
 
         # Upsert existing custom theme by id
         h.handle({"cmd": "theme_save", "theme": {
@@ -1055,7 +1061,7 @@ class LocalScheduleTests(Base):
         h.handle({"cmd": "schedule_mode", "mode": "local"})
         self.assertEqual(h.snapshot()["schedule_mode"], "local")
         self.assertEqual(hue.load_local_schedules()["mode"], "local")
-        self.assertEqual(os.stat(os.path.join(hue.CONFIG_DIR, "local_schedules.json")).st_mode & 0o777, 0o600)
+        self.assertTrue(hue._plat.is_private_path(os.path.join(hue.CONFIG_DIR, "local_schedules.json")))
         # Invalid mode ignored
         h.handle({"cmd": "schedule_mode", "mode": "cloud"})
         self.assertEqual(h.schedule_mode, "local")
@@ -1290,8 +1296,10 @@ class AudioSynthTests(Base):
 
             # Missing `parec` sets error cleanly and stops without crashing
             real_which = hue.shutil.which
+            real_find_cap = hue._plat.find_windows_capture_exe
             try:
                 hue.shutil.which = lambda _: None
+                hue._plat.find_windows_capture_exe = lambda which_fn=None: (which_fn or hue.shutil.which)("maprisma-lights-capture.exe")
                 h.handle({"cmd": "synth_config", "source": "system"})
                 h.handle({"cmd": "synth_start"})
                 deadline = time.monotonic() + 1.5
@@ -1301,6 +1309,7 @@ class AudioSynthTests(Base):
                 self.assertFalse(snap_err["running"])
                 self.assertTrue(bool(snap_err["error"]))
             finally:
+                hue._plat.find_windows_capture_exe = real_find_cap
                 hue.shutil.which = real_which
         finally:
             h.synth.stop(emit=False)
@@ -1313,7 +1322,7 @@ class AudioSynthTests(Base):
         popen_called = []
 
         def fake_which(name):
-            if name == "parec":
+            if name in ("parec", "maprisma-lights-capture.exe"):
                 at_which.set()
                 release_which.wait(timeout=2.0)
                 return "/usr/bin/parec"
@@ -1324,9 +1333,11 @@ class AudioSynthTests(Base):
             raise AssertionError("Popen must not run after source switch stopped synth")
 
         orig_which = hue.shutil.which
+        orig_find_cap = hue._plat.find_windows_capture_exe
         orig_popen = hue.subprocess.Popen
         try:
             hue.shutil.which = fake_which
+            hue._plat.find_windows_capture_exe = lambda which_fn=None: (which_fn or hue.shutil.which)("maprisma-lights-capture.exe")
             hue.subprocess.Popen = fake_popen
             h.handle({"cmd": "synth_start"})
             self.assertTrue(at_which.wait(timeout=1.5))
@@ -1341,6 +1352,7 @@ class AudioSynthTests(Base):
             self.assertEqual(popen_called, [])
         finally:
             release_which.set()
+            hue._plat.find_windows_capture_exe = orig_find_cap
             hue.shutil.which = orig_which
             hue.subprocess.Popen = orig_popen
             h.synth.stop(emit=False)
@@ -1577,7 +1589,7 @@ class FloorplanAndBridgeSyncTests(Base):
         h = self.make_hue(sample_floorplan_resources())
         h.handle({"cmd": "floorplan_template", "template_id": "studio_loft"})
         fp_path = os.path.join(hue.CONFIG_DIR, "floorplan.json")
-        self.assertEqual(os.stat(fp_path).st_mode & 0o777, 0o600)
+        self.assertTrue(hue._plat.is_private_path(fp_path))
         self.assertEqual(hue.load_floorplan()["template_id"], "studio_loft")
 
         # Symlinked floorplan.json rejected
@@ -1802,7 +1814,7 @@ class FloorplanAndBridgeSyncTests(Base):
         self.assertEqual(bg["path"], managed_png)
         self.assertEqual(bg["opacity"], 0.45)
         self.assertEqual(bg["fit"], "cover")
-        self.assertEqual(os.stat(managed_png).st_mode & 0o777, 0o600)
+        self.assertTrue(hue._plat.is_private_path(managed_png))
         self.assertEqual(hue.load_floorplan()["background"]["path"], managed_png)
 
         # 2. Switch to JPEG removes old .png and writes floorplan_bg.jpg
@@ -1870,7 +1882,7 @@ class FloorplanAndBridgeSyncTests(Base):
         script = os.path.join(HERE, "..", "scripts", "hue-lights.py")
         cli_env = dict(os.environ, XDG_CONFIG_HOME=self.dir)
         r_set = subprocess.run(
-            ["python3", script, "floorplan_bg_set", png_src, "0.4", "cover"],
+            [sys.executable, script, "floorplan_bg_set", png_src, "0.4", "cover"],
             capture_output=True, text=True, env=cli_env, check=True,
         )
         out_set = json.loads(r_set.stdout)
@@ -1879,7 +1891,7 @@ class FloorplanAndBridgeSyncTests(Base):
         self.assertEqual(out_set["background"]["fit"], "cover")
 
         r_upd = subprocess.run(
-            ["python3", script, "floorplan_bg_update", "0.75", "contain"],
+            [sys.executable, script, "floorplan_bg_update", "0.75", "contain"],
             capture_output=True, text=True, env=cli_env, check=True,
         )
         out_upd = json.loads(r_upd.stdout)
@@ -1887,7 +1899,7 @@ class FloorplanAndBridgeSyncTests(Base):
         self.assertEqual(out_upd["background"]["fit"], "contain")
 
         r_clr = subprocess.run(
-            ["python3", script, "floorplan_bg_clear"],
+            [sys.executable, script, "floorplan_bg_clear"],
             capture_output=True, text=True, env=cli_env, check=True,
         )
         out_clr = json.loads(r_clr.stdout)
@@ -1896,7 +1908,7 @@ class FloorplanAndBridgeSyncTests(Base):
 
         # CLI rejects symlink source with non-zero exit code
         r_bad = subprocess.run(
-            ["python3", script, "floorplan_bg_set", link_png],
+            [sys.executable, script, "floorplan_bg_set", link_png],
             capture_output=True, text=True, env=cli_env, check=False,
         )
         self.assertNotEqual(r_bad.returncode, 0)

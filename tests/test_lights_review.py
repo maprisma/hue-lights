@@ -54,6 +54,7 @@ class ProvidersFileTests(unittest.TestCase):
             fh.write(data)
         os.chmod(self.path, 0o600)
 
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "mkfifo"), "POSIX FIFO test")
     def test_fifo_does_not_block_and_blocks_overwrite(self):
         os.mkfifo(self.path, 0o600)
         done = []

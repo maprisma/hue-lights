@@ -4,6 +4,7 @@ import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -92,6 +93,7 @@ class Subprocesses(unittest.TestCase):
             self.assertIsNone(kw.get("preexec_fn"))
             self.assertNotIn("shell", kw)
 
+    @unittest.skipIf(os.name == "nt", "POSIX setpriv prefix test")
     def test_setpriv_prefix_when_available(self):
         (argv, _), = self.capture(lambda name: "/usr/bin/setpriv" if name == "setpriv" else None)
         self.assertEqual(argv, ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--",
@@ -103,7 +105,8 @@ class Subprocesses(unittest.TestCase):
 
     def test_running_children_are_killed_on_exit(self):
         out = []
-        thread = threading.Thread(target=lambda: out.append(hue.run_bounded(["sleep", "30"], timeout=30)))
+        sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+        thread = threading.Thread(target=lambda: out.append(hue.run_bounded(sleep_cmd, timeout=30)))
         start = time.monotonic()
         thread.start()
         for _ in range(100):
@@ -122,7 +125,8 @@ class Subprocesses(unittest.TestCase):
             self.assertEqual(hue._CHILDREN, set())
 
     def test_real_run_still_reads_output(self):
-        self.assertEqual(hue.run_bounded(["echo", "hi"]).strip(), "hi")
+        echo_cmd = [sys.executable, "-c", "print('hi')"]
+        self.assertEqual(hue.run_bounded(echo_cmd).strip(), "hi")
 
 
 class UnpairVersusPair(Base):
@@ -650,9 +654,28 @@ class UnpairDeletion(Base):
         self.assertEqual((h.phase, h.error), ("unpaired", ""))
 
     def test_unpair_reports_a_pairing_file_it_cannot_delete(self):
+        hue.save_config(PIN)
+        if os.name == "nt":
+            # Hold CONFIG_PATH open without FILE_SHARE_DELETE so unlink fails natively on Windows.
+            h = hue._plat._win_open_handle(
+                hue.CONFIG_PATH,
+                hue._plat._FILE_READ_DATA,
+                hue._plat._OPEN_EXISTING,
+                hue._plat._FILE_FLAG_OPEN_REPARSE_POINT,
+                share=hue._plat._FILE_SHARE_READ | hue._plat._FILE_SHARE_WRITE,
+            )
+            try:
+                h_obj = Quiet(PIN)
+                h_obj.handle({"cmd": "unpair"})
+                self.assertTrue(os.path.exists(hue.CONFIG_PATH))
+            finally:
+                hue._plat._kernel32.CloseHandle(h)
+            self.assertEqual((h_obj.phase, h_obj.error_code), ("unpaired", "errInternal"))
+            self.assertIn("could not be deleted", h_obj.error)
+            self.assertEqual(h_obj.config, {})
+            return
         if os.geteuid() == 0:
             self.skipTest("root can delete in a read-only folder")
-        hue.save_config(PIN)
         os.chmod(hue.CONFIG_DIR, 0o500)
         try:
             h = Quiet(PIN)

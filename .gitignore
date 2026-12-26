@@ -1,3 +1,6 @@
 target/
 dist/
 __pycache__/
+windows_stage/
+*.zip
+*.sha256

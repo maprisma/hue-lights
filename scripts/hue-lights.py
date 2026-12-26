@@ -13,7 +13,6 @@ The application key lives in $XDG_CONFIG_HOME/hue-lights/config.json
 """
 
 import atexit
-import fcntl
 import hashlib
 import http.client
 import importlib.util
@@ -22,7 +21,6 @@ import json
 import math
 import os
 import re
-import select
 import shutil
 import signal
 import socket
@@ -36,10 +34,23 @@ import threading
 import time
 import uuid
 
+
+def _load_platform_module():
+    plat_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hue_platform.py")
+    spec = importlib.util.spec_from_file_location("hue_platform", plat_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Platform module not found")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_plat = _load_platform_module()
+
+
 def _config_home():
-    """$XDG_CONFIG_HOME when it is an absolute path (the spec ignores relative ones), else ~/.config."""
-    home = os.environ.get("XDG_CONFIG_HOME", "")
-    return home if os.path.isabs(home) else os.path.join(os.path.expanduser("~"), ".config")
+    """Return user config root (absolute XDG_CONFIG_HOME on POSIX; LOCALAPPDATA on Windows)."""
+    return _plat.config_home()
 
 
 CONFIG_DIR = os.path.join(_config_home(), "hue-lights")
@@ -2360,32 +2371,15 @@ def _validate_managed_bg_path(path):
         return None
     norm = os.path.normpath(path)
     parent, base = os.path.split(norm)
-    try:
-        cfg_real = os.path.realpath(CONFIG_DIR)
-        parent_real = os.path.realpath(parent)
-    except OSError:
-        return None
-    if parent_real != cfg_real:
+    if not _plat.paths_same_dir(parent, CONFIG_DIR):
         return None
     if not base.startswith(FLOORPLAN_BG_PREFIX):
         return None
     _, ext = os.path.splitext(base.lower())
     if ext not in FLOORPLAN_BG_EXTS:
         return None
-    try:
-        fd = os.open(norm, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    if not _plat.verify_private_regular_file(norm, MAX_FLOORPLAN_BG_BYTES):
         return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            return None
-        if info.st_size <= 0 or info.st_size > MAX_FLOORPLAN_BG_BYTES:
-            return None
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
     return norm
 
 
@@ -4029,33 +4023,26 @@ def read_commands(stream):
 # Config
 
 def private_config_dir():
-    """Create the config directory as 0700 and refuse it unless it is our own real directory."""
-    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
-    info = os.lstat(CONFIG_DIR)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise OSError("config directory is not a private directory owned by this user")
-    if info.st_mode & 0o077:
-        os.chmod(CONFIG_DIR, 0o700)
-    return CONFIG_DIR
+    """Create the config directory as 0700/protected DACL and refuse unless owned by current user."""
+    return _plat.ensure_private_dir(CONFIG_DIR)
+
+
+def _read_private_bytes(path, max_bytes=MAX_CONFIG):
+    try:
+        raw, _ = _plat.open_private_read(path, max_bytes, repair_mode=False, check_private_mode=False)
+        return raw
+    except (OSError, ValueError):
+        return None
 
 
 def load_config():
     try:
-        fd = os.open(CONFIG_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO must not block
-    except OSError:
+        raw, _ = _plat.open_private_read(CONFIG_PATH, MAX_CONFIG, repair_mode=True, check_private_mode=True)
+    except (OSError, ValueError):
         return {}
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_CONFIG:
-            return {}
-        raw = os.read(fd, MAX_CONFIG)
-    except OSError:
-        return {}
-    finally:
-        os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
-    except ValueError:
+    except (ValueError, UnicodeDecodeError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -4072,42 +4059,14 @@ def load_config():
 
 
 def save_config(data):
-    """Atomic 0600 write via a unique temp file (never a predictable name, never a followed link)."""
-    directory = private_config_dir()
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".config.", suffix=".tmp")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, CONFIG_PATH)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    """Atomic private write via a unique temp file."""
+    payload = json.dumps(data, indent=2).encode("utf-8")
+    _plat.atomic_write_private(CONFIG_PATH, CONFIG_DIR, ".config.", ".tmp", payload)
 
 
 def remove_config():
-    """Delete the saved pairing. True when no pairing file is left (a missing one counts),
-    False when one is still there (not ours, or the folder is read-only)."""
-    try:
-        info = os.lstat(CONFIG_PATH)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if not ((stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)) and info.st_uid == os.getuid()):
-        return False
-    try:
-        os.unlink(CONFIG_PATH)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return True
+    """Delete the saved pairing. True when no pairing file is left, False if still present."""
+    return _plat.remove_private_file(CONFIG_PATH)
 
 
 def _rules_path():
@@ -4115,22 +4074,11 @@ def _rules_path():
 
 
 def load_rules():
-    """Load persisted dependency rules from CONFIG_DIR/rules.json (rejecting symlinks, FIFOs, >64 KiB)."""
+    """Load persisted dependency rules from CONFIG_DIR/rules.json."""
     default = {"paused": False, "rules": []}
-    path = _rules_path()
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    raw = _read_private_bytes(_rules_path(), MAX_CONFIG)
+    if raw is None:
         return default
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_CONFIG:
-            return default
-        raw = os.read(fd, MAX_CONFIG)
-    except OSError:
-        return default
-    finally:
-        os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -4156,26 +4104,11 @@ def load_rules():
 
 
 def save_rules(data):
-    """Atomic 0600 write of rules.json via unique temp file, capped at MAX_CONFIG (64 KiB)."""
+    """Atomic private write of rules.json via unique temp file, capped at MAX_CONFIG (64 KiB)."""
     payload = json.dumps(data, indent=2, allow_nan=False).encode("utf-8")
     if len(payload) > MAX_CONFIG:
         raise ValueError("rules file exceeds maximum size")
-    directory = private_config_dir()
-    path = _rules_path()
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".rules.", suffix=".tmp")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _plat.atomic_write_private(_rules_path(), CONFIG_DIR, ".rules.", ".tmp", payload)
 
 
 def _themes_path():
@@ -4183,21 +4116,10 @@ def _themes_path():
 
 
 def load_themes():
-    """Load persisted custom themes from CONFIG_DIR/themes.json (rejecting symlinks, FIFOs, >64 KiB)."""
-    path = _themes_path()
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    """Load persisted custom themes from CONFIG_DIR/themes.json."""
+    raw = _read_private_bytes(_themes_path(), MAX_CONFIG)
+    if raw is None:
         return []
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_CONFIG:
-            return []
-        raw = os.read(fd, MAX_CONFIG)
-    except OSError:
-        return []
-    finally:
-        os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -4218,26 +4140,11 @@ def load_themes():
 
 
 def save_themes(items):
-    """Atomic 0600 write of themes.json via unique temp file, capped at MAX_CONFIG (64 KiB)."""
+    """Atomic private write of themes.json via unique temp file, capped at MAX_CONFIG (64 KiB)."""
     payload = json.dumps(items, indent=2, allow_nan=False).encode("utf-8")
     if len(payload) > MAX_CONFIG:
         raise ValueError("themes file exceeds maximum size")
-    directory = private_config_dir()
-    path = _themes_path()
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".themes.", suffix=".tmp")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _plat.atomic_write_private(_themes_path(), CONFIG_DIR, ".themes.", ".tmp", payload)
 
 
 def _local_schedules_path():
@@ -4247,20 +4154,9 @@ def _local_schedules_path():
 def load_local_schedules():
     """Load persisted schedule mode & local schedules from CONFIG_DIR/local_schedules.json."""
     default = {"mode": "bridge", "schedules": []}
-    path = _local_schedules_path()
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    raw = _read_private_bytes(_local_schedules_path(), MAX_CONFIG)
+    if raw is None:
         return default
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_CONFIG:
-            return default
-        raw = os.read(fd, MAX_CONFIG)
-    except OSError:
-        return default
-    finally:
-        os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -4284,45 +4180,18 @@ def load_local_schedules():
 
 
 def save_local_schedules(data):
-    """Atomic 0600 write of local_schedules.json via unique temp file, capped at MAX_CONFIG (64 KiB)."""
+    """Atomic private write of local_schedules.json via unique temp file, capped at MAX_CONFIG."""
     payload = json.dumps(data, indent=2, allow_nan=False).encode("utf-8")
     if len(payload) > MAX_CONFIG:
         raise ValueError("local schedules file exceeds maximum size")
-    directory = private_config_dir()
-    path = _local_schedules_path()
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".local_schedules.", suffix=".tmp")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _plat.atomic_write_private(_local_schedules_path(), CONFIG_DIR, ".local_schedules.", ".tmp", payload)
 
 
 def _with_local_schedules_lock(fn):
-    """Run `fn()` under an exclusive flock on a verified private `.local_schedules.lock` file."""
+    """Run `fn()` under an exclusive lock on a verified private `.local_schedules.lock` file."""
     directory = private_config_dir()
     lock_path = os.path.join(directory, ".local_schedules.lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise OSError("unsafe local schedules lock file")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return fn()
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
+    return _plat.lock_exclusive_file(lock_path, fn)
 
 
 def update_local_schedules(mutator):
@@ -4364,21 +4233,10 @@ def _floorplan_path():
 
 
 def load_floorplan():
-    """Load persisted floorplan from CONFIG_DIR/floorplan.json (rejecting symlinks, FIFOs, >64 KiB)."""
-    path = _floorplan_path()
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    """Load persisted floorplan from CONFIG_DIR/floorplan.json."""
+    raw = _read_private_bytes(_floorplan_path(), MAX_CONFIG)
+    if raw is None:
         return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_CONFIG:
-            return None
-        raw = os.read(fd, MAX_CONFIG)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -4387,86 +4245,38 @@ def load_floorplan():
 
 
 def save_floorplan(data):
-    """Validate and atomically write floorplan.json as 0600 via unique temp file, capped at MAX_CONFIG."""
+    """Validate and atomically write floorplan.json via unique temp file, capped at MAX_CONFIG."""
     validated = validate_floorplan(data)
     if validated is None:
         raise ValueError("invalid floorplan")
     payload = json.dumps(validated, indent=2, allow_nan=False).encode("utf-8")
     if len(payload) > MAX_CONFIG:
         raise ValueError("floorplan file exceeds maximum size")
-    directory = private_config_dir()
-    path = _floorplan_path()
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".floorplan.", suffix=".tmp")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _plat.atomic_write_private(_floorplan_path(), CONFIG_DIR, ".floorplan.", ".tmp", payload)
     return validated
 
 
 def clear_floorplan_background():
     """Remove any managed `floorplan_bg.*` files strictly inside CONFIG_DIR."""
     try:
-        dir_info = os.lstat(CONFIG_DIR)
+        _plat.ensure_private_dir(CONFIG_DIR)
     except OSError:
         return
-    if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != os.getuid():
-        return
-    cfg_real = os.path.realpath(CONFIG_DIR)
     for entry in MANAGED_FLOORPLAN_BG_NAMES:
         full = os.path.join(CONFIG_DIR, entry)
-        if os.path.realpath(os.path.dirname(full)) != cfg_real:
-            continue
-        try:
-            info = os.lstat(full)
-        except OSError:
-            continue
-        if (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)) and info.st_uid == os.getuid():
-            try:
-                os.unlink(full)
-            except OSError:
-                pass
+        if _plat.paths_same_dir(os.path.dirname(full), CONFIG_DIR):
+            _plat.remove_private_file(full)
 
 
 def set_floorplan_background(source_path):
     """Validate a local image file (PNG/JPEG/WEBP, <= 15 MB, non-symlink, valid magic bytes) and
-    atomically copy it (0600) to CONFIG_DIR/floorplan_bg.<ext>, removing any older background file."""
+    atomically copy it to CONFIG_DIR/floorplan_bg.<ext>, removing any older background file."""
     if not isinstance(source_path, str) or not source_path or "\x00" in source_path:
         raise ValueError("invalid background path")
-    if os.path.islink(source_path):
-        raise ValueError("symlinks are not allowed")
     _, raw_ext = os.path.splitext(source_path.lower())
     if raw_ext not in FLOORPLAN_BG_EXTS:
         raise ValueError("unsupported image extension")
-    fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("background source is not a regular file")
-        if info.st_size <= 0 or info.st_size > MAX_FLOORPLAN_BG_BYTES:
-            raise ValueError("background image exceeds size limit")
-        chunks = []
-        total = 0
-        while total <= MAX_FLOORPLAN_BG_BYTES:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total <= 0 or total > MAX_FLOORPLAN_BG_BYTES:
-            raise ValueError("background image exceeds size limit")
-        raw_bytes = b"".join(chunks)
-    finally:
-        os.close(fd)
+    raw_bytes = _plat.read_source_file_bytes(source_path, MAX_FLOORPLAN_BG_BYTES)
 
     detected = _detect_image_ext(raw_bytes)
     expected = ".jpg" if raw_ext == ".jpeg" else raw_ext
@@ -4484,32 +4294,13 @@ def set_floorplan_background(source_path):
     directory = private_config_dir()
     target_name = FLOORPLAN_BG_PREFIX + detected.lstrip(".")
     target_path = os.path.join(directory, target_name)
-    tfd, tmp = tempfile.mkstemp(dir=directory, prefix=".floorplan_bg.", suffix=".tmp")
-    try:
-        os.fchmod(tfd, 0o600)
-        with os.fdopen(tfd, "wb") as fh:
-            fh.write(raw_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, target_path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _plat.atomic_write_private(target_path, directory, ".floorplan_bg.", ".tmp", raw_bytes)
 
     # Remove only older managed floorplan_bg.{png,jpg,webp} files (never unrelated user files)
     for entry in MANAGED_FLOORPLAN_BG_NAMES:
         if entry == target_name:
             continue
-        old_path = os.path.join(directory, entry)
-        try:
-            old_info = os.lstat(old_path)
-            if (stat.S_ISREG(old_info.st_mode) or stat.S_ISLNK(old_info.st_mode)) and old_info.st_uid == os.getuid():
-                os.unlink(old_path)
-        except OSError:
-            pass
+        _plat.remove_private_file(os.path.join(directory, entry))
     return target_path
 
 
@@ -4541,42 +4332,16 @@ def _parent_death_prefix():
 
 def run_bounded(argv, timeout=6.0, max_bytes=262144):
     """Run a fixed argv (no shell) and read at most `max_bytes` of stdout before `timeout`."""
-    try:
-        with _CHILDREN_LOCK:
-            proc = subprocess.Popen(_parent_death_prefix() + list(argv), stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            _CHILDREN.add(proc)
-    except OSError:
-        return ""
-    chunks, size = [], 0
-    deadline = time.monotonic() + timeout
-    fd = proc.stdout.fileno()
-    try:
-        while size < max_bytes:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                break
-            chunk = os.read(fd, min(65536, max_bytes - size))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-    except OSError:
-        pass
-    finally:
-        proc.stdout.close()
-        if proc.poll() is None:
-            proc.kill()
-        try:
-            proc.wait(timeout=0.5)
-        except subprocess.SubprocessError:
-            pass
-        with _CHILDREN_LOCK:
-            _CHILDREN.discard(proc)
-    return b"".join(chunks).decode("utf-8", "replace")
+    prefix = _parent_death_prefix() if not _plat.IS_WINDOWS else []
+    return _plat.run_bounded(
+        argv,
+        timeout=timeout,
+        max_bytes=max_bytes,
+        children_set=_CHILDREN,
+        children_lock=_CHILDREN_LOCK,
+        popen_fn=subprocess.Popen,
+        prefix=prefix,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -5177,22 +4942,35 @@ class SynthController:
                     stop_ev.wait(0.05)
                     continue
 
-                # System or microphone capture via PulseAudio/PipeWire `parec`
-                parec = shutil.which("parec")
-                if not parec:
-                    with self.hue.lock:
-                        self.error = "parec not available"
-                        self.running = False
-                        self.bass = self.mids = self.treble = 0.0
-                        self.beat = False
-                    self.hue.emit()
-                    return
-                device = "@DEFAULT_MONITOR@" if source == "system" else "@DEFAULT_SOURCE@"
-                argv = _parent_death_prefix() + [
-                    parec, "--raw", "--format=s16le", "--channels=1", "--rate=16000",
-                    "--device=" + device,
-                ]
+                if _plat.IS_WINDOWS:
+                    cap_exe = _plat.find_windows_capture_exe(which_fn=shutil.which)
+                    if not cap_exe:
+                        with self.hue.lock:
+                            self.error = "audio capture tool not available"
+                            self.running = False
+                            self.bass = self.mids = self.treble = 0.0
+                            self.beat = False
+                        self.hue.emit()
+                        return
+                    argv = [cap_exe, "--source", source]
+                else:
+                    # System or microphone capture via PulseAudio/PipeWire `parec`
+                    parec = shutil.which("parec")
+                    if not parec:
+                        with self.hue.lock:
+                            self.error = "parec not available"
+                            self.running = False
+                            self.bass = self.mids = self.treble = 0.0
+                            self.beat = False
+                        self.hue.emit()
+                        return
+                    device = "@DEFAULT_MONITOR@" if source == "system" else "@DEFAULT_SOURCE@"
+                    argv = _parent_death_prefix() + [
+                        parec, "--raw", "--format=s16le", "--channels=1", "--rate=16000",
+                        "--device=" + device,
+                    ]
                 proc = None
+                reader = None
                 try:
                     with self._proc_lock:
                         if stop_ev.is_set() or self.hue._stop.is_set():
@@ -5201,6 +4979,7 @@ class SynthController:
                             proc = subprocess.Popen(
                                 argv, shell=False, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                **_plat.popen_hidden_kwargs(),
                             )
                             _CHILDREN.add(proc)
                         self._proc = proc
@@ -5208,7 +4987,7 @@ class SynthController:
                         if stop_ev.is_set() or not self.running:
                             break
                     tracker.reset()
-                    fd = proc.stdout.fileno()
+                    reader = _plat.PipeChunkReader(proc.stdout)
                     pcm_buf = bytearray()
                     chunk_bytes = 1024  # 512 s16le samples = 32ms @ 16kHz
                     while not stop_ev.is_set() and not self.hue._stop.is_set():
@@ -5218,15 +4997,11 @@ class SynthController:
                             sensitivity = self.sensitivity
                             smoothness = self.smoothness
                         try:
-                            ready, _, _ = select.select([fd], [], [], 0.1)
+                            chunk = reader.read_chunk(timeout=0.1)
                         except (OSError, ValueError):
                             break
-                        if not ready:
+                        if chunk is None:
                             continue
-                        try:
-                            chunk = os.read(fd, 4096)
-                        except OSError:
-                            chunk = b""
                         if not chunk:
                             if not stop_ev.is_set():
                                 with self.hue.lock:
@@ -5267,6 +5042,8 @@ class SynthController:
                             if self._proc is proc:
                                 self._proc = None
                         self._terminate_proc(proc)
+                    if reader is not None:
+                        reader.close()
         finally:
             with self.hue.lock:
                 if self._thread is threading.current_thread():
@@ -5802,6 +5579,16 @@ class Hue:
                 return
 
     def discover_now(self):
+        if _plat.IS_WINDOWS:
+            found = {}
+            for _svc, name, ip, _port in _plat.browse_mdns_services(["_hue._tcp"], timeout=1.6):
+                if valid_bridge_ip(ip) and ip not in found:
+                    found[ip] = {"ip": ip, "name": clean(name or "Hue Bridge", 40) or "Hue Bridge"}
+            for item in _plat.discover_hue_ssdp(timeout=1.2):
+                ip = item.get("ip", "")
+                if valid_bridge_ip(ip) and ip not in found:
+                    found[ip] = {"ip": ip, "name": clean(item.get("name") or "Hue Bridge", 40) or "Hue Bridge"}
+            return list(found.values())
         return parse_avahi_hue(run_bounded(["avahi-browse", "-rtpk", "_hue._tcp"]).splitlines())
 
     def claim_discovery(self):
@@ -7356,10 +7143,17 @@ class Hue:
                 self.emit()
                 self.wake.set()
         elif name == "floorplan_save":
-            fp = validate_floorplan(cmd.get("floorplan"))
-            if fp is None:
-                return
+            raw_fp = cmd.get("floorplan")
+            preserve_bg = bool(cmd.get("preserve_background"))
             with self.lock:
+                if preserve_bg and isinstance(raw_fp, dict):
+                    cur_fp = self._ensure_floorplan()
+                    if isinstance(cur_fp.get("background"), dict):
+                        raw_fp = dict(raw_fp)
+                        raw_fp["background"] = dict(cur_fp["background"])
+                fp = validate_floorplan(raw_fp)
+                if fp is None:
+                    return
                 if not fp.get("bridge_id") and self.config.get("bridge_id"):
                     fp["bridge_id"] = self.config["bridge_id"]
                 fp = save_floorplan(fp)
@@ -8095,7 +7889,9 @@ def _terminate(signum, _frame):
 
 def main():
     atexit.register(kill_children)
-    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGINT, _terminate)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _terminate)
     if "--once" in sys.argv:
         hue = Hue()
         hue.refresh()

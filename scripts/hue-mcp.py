@@ -17,7 +17,7 @@ import time
 
 
 SERVER_NAME = "maprisma-hue-lights"
-SERVER_VERSION = "0.5.6"
+SERVER_VERSION = "0.6.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26")
 STATE_RESOURCE_URI = "hue://state"
@@ -1662,7 +1662,9 @@ def _terminate(signum, _frame):
 
 
 def main():
-    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGINT, _terminate)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _terminate)
     server = HueMCPServer()
     try:
         server.serve_stdio()

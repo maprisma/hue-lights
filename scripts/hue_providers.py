@@ -29,10 +29,24 @@ import concurrent.futures
 import copy
 import hashlib
 import http.client
+import importlib.util
 import ipaddress
 import json
 import math
 import os
+
+
+def _load_platform_module():
+    plat_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hue_platform.py")
+    spec = importlib.util.spec_from_file_location("hue_platform", plat_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Platform module not found")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_plat = _load_platform_module()
 import re
 import secrets
 import socket
@@ -1416,7 +1430,17 @@ def discover_providers(run_bounded=None):
             "badge": meta["badge"],
         }
 
-    if run_bounded is not None:
+    if _plat.IS_WINDOWS:
+        bonjour_map = {
+            meta["bonjour"]: kind
+            for kind, meta in PROVIDER_KINDS.items()
+            if meta.get("bonjour")
+        }
+        for svc, svc_name, ip, port in _plat.browse_mdns_services(list(bonjour_map.keys()), timeout=1.8):
+            kind = bonjour_map.get(svc)
+            if kind:
+                add(kind, svc_name, ip, port or PROVIDER_KINDS[kind]["default_port"])
+    elif run_bounded is not None:
         for kind, meta in PROVIDER_KINDS.items():
             svc = meta.get("bonjour")
             if not svc:
@@ -1541,6 +1565,8 @@ class ProviderManager:
         self.results = {}              # conn_id -> {"rooms", "sensors", "light_count", "on_count"}
         self.results_gen = {}          # conn_id -> generation the current results were fetched under
         self._save_lock = threading.Lock()  # one providers.json snapshot+write+replace at a time
+        self._tls = threading.local()
+        self._saw_disk_providers = False
         self.connected = {}            # conn_id -> bool
         self.errors = {}               # conn_id -> str
         self.wled_effects = {}         # conn_id -> [str]
@@ -1573,56 +1599,28 @@ class ProviderManager:
         return os.path.join(self.config_dir, "providers.json")
 
     def _ensure_private_dir(self):
-        os.makedirs(self.config_dir, mode=0o700, exist_ok=True)
-        st = os.lstat(self.config_dir)
-        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
-            raise PermissionError("Config directory is not private.")
-        if st.st_mode & 0o077:
-            os.chmod(self.config_dir, 0o700)
+        _plat.ensure_private_dir(self.config_dir)
 
     def load(self):
         path = self._path()
-        # O_NONBLOCK: a FIFO planted at this path must not block the helper before fstat rejects it
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(path, flags)
+            blob, repaired = _plat.open_private_read(
+                path, 262144, repair_mode=True, check_private_mode=True
+            )
+            if repaired:
+                self.load_warning = "Repaired permissions on providers.json to private (0600)."
         except FileNotFoundError:
             return
-        except OSError:
+        except (OSError, ValueError):
             self._load_blocked = True
             self.load_warning = "Could not open providers.json securely — refusing to overwrite."
             return
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 262144:
-                self._load_blocked = True
-                self.load_warning = "providers.json is not a valid private file — refusing to overwrite."
-                return
-            if (st.st_mode & 0o077) != 0:
-                # C5: Repair relaxed permissions on user-owned providers.json instead of wiping saved devices
-                try:
-                    os.fchmod(fd, 0o600)
-                    self.load_warning = "Repaired permissions on providers.json to private (0600)."
-                except OSError:
-                    self._load_blocked = True
-                    self.load_warning = "providers.json permissions are too open and could not be fixed — refusing to overwrite."
-                    return
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
-                blob = fh.read(262145)
-            if len(blob) > 262144:
-                raise ValueError("providers.json too large")
             raw = json.loads(blob.decode("utf-8"))
-        except (OSError, ValueError, RecursionError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             self._load_blocked = True
             self.load_warning = "providers.json could not be parsed — refusing to overwrite."
             return
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
         items = raw.get("providers") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
             self._load_blocked = True
@@ -1642,36 +1640,24 @@ class ProviderManager:
                 loaded.append(clean_c)
         with self.lock:
             self.connections = loaded
+            self._saw_disk_providers = True
             for c in loaded:
                 self.conn_generations.setdefault(c["id"], 1)
 
     def save(self):
         if self._load_blocked:
             raise ProviderError(self.load_warning or "Could not load providers.json — refusing to overwrite.")
-        # Snapshot, write and replace as one step, so a slower save of older state (e.g. a poll
-        # thread pinning a certificate) can never replace a newer one. Lock order: _save_lock, then lock.
+        # Cross-process exclusive lock + in-process lock so concurrent GUI/MCP updates never drop edits.
         with self._save_lock:
             self._ensure_private_dir()
-            with self.lock:
-                payload = {"version": 1, "providers": copy.deepcopy(self.connections)}
-            data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-            path = self._path()
-            tmp = os.path.join(self.config_dir, f".providers.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(fd, view):]
-                os.fsync(fd)
-            except BaseException:
-                os.close(fd)
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
-            os.close(fd)
-            os.replace(tmp, path)
+            lock_path = os.path.join(self.config_dir, ".providers.lock")
+            def _write():
+                with self.lock:
+                    payload = {"version": 1, "providers": copy.deepcopy(self.connections)}
+                data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                _plat.atomic_write_private(self._path(), self.config_dir, ".providers.", ".tmp", data)
+                self._saw_disk_providers = True
+            _plat.lock_exclusive_file(lock_path, _write)
 
     def secrets(self):
         with self.lock:
@@ -1730,19 +1716,21 @@ class ProviderManager:
                     if consume_pair:
                         self._paired_tokens.pop(pair_id, None)
         reset_fp = bool(merged.get("reset_cert_fingerprint"))
-        if not cand["token"]:
-            # Reuse saved token ONLY when kind, host, AND port still match the saved connection!
+        if not getattr(self._tls, "skip_saved_inherit", False) and (not cand["token"] or (not reset_fp and not cand["cert_fingerprint"])):
+            # Inherit saved credentials/pin ONLY when kind, host, port, AND TLS mode match!
             with self.lock:
                 for c in self.connections:
                     if (c["id"] == cand["id"]
                             and c["kind"] == cand["kind"]
                             and c["host"].lower() == cand["host"].lower()
-                            and c["port"] == cand["port"]):
-                        cand["token"] = c.get("token", "")
+                            and c["port"] == cand["port"]
+                            and bool(c.get("use_https")) == bool(cand["use_https"])):
+                        if not cand["token"]:
+                            cand["token"] = c.get("token", "")
                         if not reset_fp and c.get("cert_fingerprint") and not cand["cert_fingerprint"]:
                             cand["cert_fingerprint"] = c["cert_fingerprint"]
                         break
-        elif reset_fp:
+        if reset_fp:
             cand["cert_fingerprint"] = ""
         return cand
 
@@ -1750,107 +1738,217 @@ class ProviderManager:
         with self._send_lock(cid):
             return self._trust_new_certificate_unlocked(cid)
 
+    def _with_locked_connections(self, mutator):
+        """Serialize cross-process read-modify-write under `_save_lock` + `.providers.lock`."""
+        with self._save_lock:
+            self._ensure_private_dir()
+            lock_path = os.path.join(self.config_dir, ".providers.lock")
+            def _run():
+                # Reload disk state first if a valid providers.json exists so external writes aren't clobbered.
+                path = self._path()
+                try:
+                    blob, _ = _plat.open_private_read(path, 262144, repair_mode=True, check_private_mode=True)
+                    raw = json.loads(blob.decode("utf-8"))
+                    items = raw.get("providers") if isinstance(raw, dict) else raw
+                    if not isinstance(items, list) or len(items) > MAX_PROVIDERS:
+                        raise ValueError("Invalid providers.json format")
+                    disk_conns = []
+                    seen = set()
+                    for entry in items:
+                        if not isinstance(entry, dict):
+                            raise ValueError("Invalid entry in providers.json")
+                        raw_id = entry.get("id")
+                        if not isinstance(raw_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,24}", raw_id):
+                            raise ValueError("Invalid entry id in providers.json")
+                        raw_port = entry.get("port")
+                        if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (1 <= raw_port <= 65535):
+                            raise ValueError("Invalid entry port in providers.json")
+                        if "cert_fingerprint" in entry:
+                            raw_fp = entry["cert_fingerprint"]
+                            if not isinstance(raw_fp, str) or (raw_fp != "" and not SHA256_HEX_RE.match(raw_fp.strip().lower())):
+                                raise ValueError("Invalid certificate fingerprint in providers.json")
+                        clean_c = sanitize_connection(entry)
+                        if not clean_c or clean_c["id"] != raw_id or clean_c["id"] in seen:
+                            raise ValueError("Invalid entry in providers.json")
+                        seen.add(clean_c["id"])
+                        disk_conns.append(clean_c)
+                    with self.lock:
+                        old_by_id = {c["id"]: c for c in self.connections}
+                        disk_ids = {c["id"] for c in disk_conns}
+                        for old_id in list(self.conn_generations):
+                            if old_id not in disk_ids:
+                                self.conn_generations.pop(old_id, None)
+                        for c in disk_conns:
+                            prev = old_by_id.get(c["id"])
+                            if prev is None:
+                                self.conn_generations.setdefault(c["id"], 1)
+                            elif (
+                                prev.get("kind") != c.get("kind")
+                                or prev.get("host", "").lower() != c.get("host", "").lower()
+                                or prev.get("port") != c.get("port")
+                                or bool(prev.get("use_https")) != bool(c.get("use_https"))
+                            ):
+                                self.conn_generations[c["id"]] = self.conn_generations.get(c["id"], 1) + 1
+                        self.connections = disk_conns
+                        self._saw_disk_providers = True
+                        self.load_warning = ""
+                        self._load_blocked = False
+                except FileNotFoundError:
+                    with self.lock:
+                        self.load_warning = ""
+                        self._load_blocked = False
+                        if self._saw_disk_providers:
+                            self.connections = []
+                            self.conn_generations.clear()
+                except (OSError, ValueError, RecursionError) as exc:
+                    msg = self.redact(str(exc)) or "Could not load providers.json — refusing to overwrite."
+                    with self.lock:
+                        self.load_warning = msg
+                        self._load_blocked = True
+                    raise ProviderError(msg)
+                if self._load_blocked:
+                    raise ProviderError(self.load_warning or "Could not load providers.json — refusing to overwrite.")
+                res = mutator()
+                if res is False:
+                    return False
+                if self._load_blocked:
+                    raise ProviderError(self.load_warning or "Could not load providers.json — refusing to overwrite.")
+                with self.lock:
+                    payload = {"version": 1, "providers": copy.deepcopy(self.connections)}
+                data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                _plat.atomic_write_private(path, self.config_dir, ".providers.", ".tmp", data)
+                self._saw_disk_providers = True
+                return res
+            return _plat.lock_exclusive_file(lock_path, _run)
+
     def _trust_new_certificate_unlocked(self, cid):
         """B4: Clear the pinned TLS fingerprint while keeping the connection ID and saved token."""
-        found = False
-        with self.lock:
-            for c in self.connections:
-                if c["id"] == cid:
-                    c["cert_fingerprint"] = ""
-                    self.conn_generations[cid] = self.conn_generations.get(cid, 0) + 1
-                    self._drop_pending_for(cid)
-                    self.errors.pop(cid, None)
-                    self._fail_counts.pop(cid, None)
-                    self._next_poll_at.pop(cid, None)
-                    found = True
-                    break
-        if not found:
+        def _mut():
+            with self.lock:
+                for c in self.connections:
+                    if c["id"] == cid:
+                        c["cert_fingerprint"] = ""
+                        self.conn_generations[cid] = self.conn_generations.get(cid, 0) + 1
+                        self._drop_pending_for(cid)
+                        self.errors.pop(cid, None)
+                        self._fail_counts.pop(cid, None)
+                        self._next_poll_at.pop(cid, None)
+                        return True
             raise ProviderError("Device not found.")
-        self.save()
+        ok = self._with_locked_connections(_mut)
         self.trigger_refresh()
-        return True
+        return ok
 
     def save_connection(self, raw):
-        clean_c = self._resolve_saved_or_paired_secret(raw, consume_pair=True)
+        raw_dict = dict(raw) if isinstance(raw, dict) else {}
+        reset_fp = bool(raw_dict.get("reset_cert_fingerprint"))
+        self._tls.skip_saved_inherit = True
+        try:
+            clean_c = self._resolve_saved_or_paired_secret(raw, consume_pair=True)
+        finally:
+            self._tls.skip_saved_inherit = False
         if not clean_c:
             raise ProviderError("Invalid device configuration (check local IP / host).")
+        explicit_secret = bool(clean_c.get("token"))
+        explicit_fp = bool(clean_c.get("cert_fingerprint")) and not reset_fp
         with self.lock:
             if not any(c["id"] == clean_c["id"] for c in self.connections):
                 # A new device never reuses an ID the panel names: IDs (and their generations) of
                 # removed devices are never seen again.
                 clean_c["id"] = uuid.uuid4().hex[:12]
         with self._send_lock(clean_c["id"]):
-            return self._save_connection_unlocked(clean_c)
+            return self._save_connection_unlocked(
+                clean_c, explicit_secret=explicit_secret, explicit_fp=explicit_fp, reset_fp=reset_fp
+            )
 
-    def _save_connection_unlocked(self, clean_c):
+    def _save_connection_unlocked(self, clean_c, explicit_secret=True, explicit_fp=False, reset_fp=False):
         meta = PROVIDER_KINDS[clean_c["kind"]]
-        if meta["requires_token"] and not clean_c["token"]:
-            raise ProviderError("Access token is required (enter a token or re-pair for this host).")
-        with self.lock:
-            # E2: Block duplicate (kind, host, port) for a different connection ID
-            for c in self.connections:
-                if (c["id"] != clean_c["id"]
-                        and c["kind"] == clean_c["kind"]
-                        and c["host"].lower() == clean_c["host"].lower()
-                        and c["port"] == clean_c["port"]):
-                    raise ProviderError("A device with this address is already added.")
-            replaced = False
-            for idx, c in enumerate(self.connections):
-                if c["id"] == clean_c["id"]:
-                    self.connections[idx] = clean_c
-                    replaced = True
-                    break
-            if not replaced:
-                if len(self.connections) >= MAX_PROVIDERS:
-                    raise ProviderError("Maximum number of devices reached.")
-                self.connections.append(clean_c)
-            self.conn_generations[clean_c["id"]] = self.conn_generations.get(clean_c["id"], 0) + 1
-            self._drop_pending_for(clean_c["id"])
-            self._forget_device_state(clean_c["id"])
-            self.errors.pop(clean_c["id"], None)
-            self._fail_counts.pop(clean_c["id"], None)
-            self._next_poll_at.pop(clean_c["id"], None)
-        self.save()
+        def _mut():
+            cand = dict(clean_c)
+            if reset_fp:
+                cand["cert_fingerprint"] = ""
+            with self.lock:
+                # Re-resolve existing saved secret & cert pin against the locked on-disk record.
+                for c in self.connections:
+                    if (c["id"] == cand["id"]
+                            and c["kind"] == cand["kind"]
+                            and c["host"].lower() == cand["host"].lower()
+                            and c["port"] == cand["port"]
+                            and bool(c.get("use_https")) == bool(cand["use_https"])):
+                        if not explicit_secret and c.get("token"):
+                            cand["token"] = c["token"]
+                        if not reset_fp and not explicit_fp and c.get("cert_fingerprint"):
+                            cand["cert_fingerprint"] = c["cert_fingerprint"]
+                        break
+                if meta["requires_token"] and not cand["token"]:
+                    raise ProviderError("Access token is required (enter a token or re-pair for this host).")
+                # E2: Block duplicate (kind, host, port) for a different connection ID
+                for c in self.connections:
+                    if (c["id"] != cand["id"]
+                            and c["kind"] == cand["kind"]
+                            and c["host"].lower() == cand["host"].lower()
+                            and c["port"] == cand["port"]):
+                        raise ProviderError("A device with this address is already added.")
+                replaced = False
+                for idx, c in enumerate(self.connections):
+                    if c["id"] == cand["id"]:
+                        self.connections[idx] = cand
+                        replaced = True
+                        break
+                if not replaced:
+                    if len(self.connections) >= MAX_PROVIDERS:
+                        raise ProviderError("Maximum number of devices reached.")
+                    self.connections.append(cand)
+                self.conn_generations[cand["id"]] = self.conn_generations.get(cand["id"], 0) + 1
+                self._drop_pending_for(cand["id"])
+                self._forget_device_state(cand["id"])
+                self.errors.pop(cand["id"], None)
+                self._fail_counts.pop(cand["id"], None)
+                self._next_poll_at.pop(cand["id"], None)
+            return cand
+        saved = self._with_locked_connections(_mut)
         self.trigger_refresh()
-        return clean_c
+        return saved
 
     def remove_connection(self, cid):
         with self._send_lock(cid):
             return self._remove_connection_unlocked(cid)
 
     def _remove_connection_unlocked(self, cid):
-        with self.lock:
-            if not any(c["id"] == cid for c in self.connections):
-                return False  # unknown ID from the panel: nothing to change, nothing remembered
-            self.connections = [c for c in self.connections if c["id"] != cid]
-            self._drop_pending_for(cid)
-            self._forget_device_state(cid)
-            # IDs are never reused (save_connection), so all per-ID bookkeeping can go.
-            self.conn_generations.pop(cid, None)
-            self._send_locks.pop(cid, None)
-            self.errors.pop(cid, None)
-            self._fail_counts.pop(cid, None)
-            self._next_poll_at.pop(cid, None)
-        self.save()
+        def _mut():
+            with self.lock:
+                if not any(c["id"] == cid for c in self.connections):
+                    return False
+                self.connections = [c for c in self.connections if c["id"] != cid]
+                self._drop_pending_for(cid)
+                self._forget_device_state(cid)
+                self.conn_generations.pop(cid, None)
+                self._send_locks.pop(cid, None)
+                self.errors.pop(cid, None)
+                self._fail_counts.pop(cid, None)
+                self._next_poll_at.pop(cid, None)
+                return True
+        return bool(self._with_locked_connections(_mut))
 
     def toggle_connection(self, cid, enabled):
         with self._send_lock(cid):
             return self._toggle_connection_unlocked(cid, enabled)
 
     def _toggle_connection_unlocked(self, cid, enabled):
-        with self.lock:
-            for c in self.connections:
-                if c["id"] == cid:
-                    c["enabled"] = bool(enabled)
-                    self.conn_generations[cid] = self.conn_generations.get(cid, 0) + 1
-                    self._drop_pending_for(cid)
-                    if not enabled:
-                        self.results.pop(cid, None)
-                        self.connected[cid] = False
-                        self.errors[cid] = ""
-                    break
-        self.save()
-        if enabled:
+        def _mut():
+            with self.lock:
+                for c in self.connections:
+                    if c["id"] == cid:
+                        c["enabled"] = bool(enabled)
+                        self.conn_generations[cid] = self.conn_generations.get(cid, 0) + 1
+                        self._drop_pending_for(cid)
+                        if not enabled:
+                            self.results.pop(cid, None)
+                            self.connected[cid] = False
+                            self.errors[cid] = ""
+                        return True
+                return False
+        if self._with_locked_connections(_mut) and enabled:
             self.trigger_refresh()
 
     # -- Dedicated non-blocking worker for polling & coalesced sends
@@ -1963,23 +2061,34 @@ class ProviderManager:
                     self._on_change()
         return True
 
-    def _persist_captured_fp(self, cid, gen, captured_fp):
+    def _persist_captured_fp(self, cid, gen, captured_fp, expected_endpoint=None):
         if not captured_fp or not SHA256_HEX_RE.match(captured_fp):
             return
-        changed = False
         with self.lock:
             if self.conn_generations.get(cid) != gen:
                 return
-            for c in self.connections:
-                if c["id"] == cid and not c.get("cert_fingerprint"):
-                    c["cert_fingerprint"] = captured_fp
-                    changed = True
-                    break
-        if changed:
-            try:
-                self.save()
-            except OSError:
-                pass
+            if not any(
+                c["id"] == cid
+                and not c.get("cert_fingerprint")
+                and (expected_endpoint is None or (c["kind"], c["host"].lower(), c["port"], bool(c["use_https"])) == expected_endpoint)
+                for c in self.connections
+            ):
+                return
+        def _mut():
+            with self.lock:
+                if self.conn_generations.get(cid) != gen:
+                    return False
+                for c in self.connections:
+                    if c["id"] == cid and not c.get("cert_fingerprint"):
+                        if expected_endpoint is not None and (c["kind"], c["host"].lower(), c["port"], bool(c["use_https"])) != expected_endpoint:
+                            return False
+                        c["cert_fingerprint"] = captured_fp
+                        return True
+                return False
+        try:
+            self._with_locked_connections(_mut)
+        except (OSError, ProviderError):
+            pass
 
     def _fetch_ha_areas(self, conn, hdrs, fp_capture):
         tpl = (
@@ -2034,7 +2143,10 @@ class ProviderManager:
             if not (200 <= st < 300):
                 raise ProviderError(f"Home Assistant HTTP {st}")
             if fp_capture and gen is not None:
-                self._persist_captured_fp(conn["id"], gen, fp_capture[0])
+                self._persist_captured_fp(
+                    conn["id"], gen, fp_capture[0],
+                    expected_endpoint=(kind, host.lower(), port, bool(conn["use_https"])),
+                )
             states = json.loads(raw.decode("utf-8"))
             # Pin the follow-up request to the certificate just seen (trust on first use), so a
             # certificate swap between the two requests cannot receive the bearer token.
@@ -2153,7 +2265,10 @@ class ProviderManager:
             if not (200 <= st < 300):
                 raise ProviderError(f"DIRIGERA HTTP {st}")
             if fp_capture and gen is not None:
-                self._persist_captured_fp(conn["id"], gen, fp_capture[0])
+                self._persist_captured_fp(
+                    conn["id"], gen, fp_capture[0],
+                    expected_endpoint=(kind, host.lower(), port, True),
+                )
             devices = json.loads(raw.decode("utf-8"))
             raw_scenes = []
             try:
