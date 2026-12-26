@@ -2,6 +2,12 @@ use std::sync::OnceLock;
 
 #[cfg(windows)]
 static INSTANCE_HANDLES: OnceLock<(isize, isize, [isize; 5])> = OnceLock::new();
+#[cfg(windows)]
+static WAKEUP_STARTED: OnceLock<()> = OnceLock::new();
+#[cfg(windows)]
+static SHOW_SIGNALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static TAB_SIGNALED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
 
 /// Splits a Windows command line string respecting double quotes.
 pub fn parse_cmdline(cmd: &str) -> Vec<String> {
@@ -108,20 +114,157 @@ pub fn activate_existing_instance(_app_id: &str, _start_in_tray: bool, _requeste
 }
 
 #[cfg(windows)]
+pub fn hwnd_is_hidden(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        IsWindowVisible(h) == 0 || IsIconic(h) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hwnd_is_hidden(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn wake_hwnd_show(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        } else {
+            ShowWindow(h, SW_SHOW);
+        }
+        SetWindowPos(
+            h,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetForegroundWindow(h);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wake_hwnd_show(_hwnd: isize) {}
+
+#[cfg(windows)]
+pub fn wake_hwnd_quit(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_SHOWNA);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wake_hwnd_quit(_hwnd: isize) {}
+
+#[cfg(windows)]
+pub fn post_hwnd_close(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn post_hwnd_close(_hwnd: isize) {}
+
+#[cfg(windows)]
+pub fn start_instance_wakeup_thread(hwnd: isize, ctx: egui::Context) {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+
+    if hwnd == 0 || WAKEUP_STARTED.set(()).is_err() {
+        return;
+    }
+    let Some(&(_, show_evt, tab_evts)) = INSTANCE_HANDLES.get() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("win-instance-wake".to_string())
+        .spawn(move || {
+            let mut handles: Vec<HANDLE> = Vec::with_capacity(6);
+            let mut kinds: Vec<Option<usize>> = Vec::with_capacity(6);
+            if show_evt != 0 {
+                handles.push(show_evt as HANDLE);
+                kinds.push(None);
+            }
+            for (idx, &ev) in tab_evts.iter().enumerate() {
+                if ev != 0 {
+                    handles.push(ev as HANDLE);
+                    kinds.push(Some(idx));
+                }
+            }
+            if handles.is_empty() {
+                return;
+            }
+            loop {
+                let rc = unsafe {
+                    WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+                };
+                if rc >= WAIT_OBJECT_0 && ((rc - WAIT_OBJECT_0) as usize) < handles.len() {
+                    let slot = (rc - WAIT_OBJECT_0) as usize;
+                    if let Some(tab_idx) = kinds[slot] {
+                        TAB_SIGNALED.store(tab_idx as isize, Ordering::SeqCst);
+                    } else {
+                        SHOW_SIGNALED.store(true, Ordering::SeqCst);
+                        wake_hwnd_show(hwnd);
+                    }
+                    ctx.request_repaint();
+                } else {
+                    break;
+                }
+            }
+        });
+}
+
+#[cfg(not(windows))]
+pub fn start_instance_wakeup_thread(_hwnd: isize, _ctx: egui::Context) {}
+
+#[cfg(windows)]
 pub fn poll_show_requested() -> (bool, Option<usize>) {
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-    let Some(&(_, show_evt, tab_evts)) = INSTANCE_HANDLES.get() else {
-        return (false, None);
-    };
-    let mut tab = None;
-    for (idx, &ev) in tab_evts.iter().enumerate() {
-        if ev != 0 && unsafe { WaitForSingleObject(ev as HANDLE, 0) } == WAIT_OBJECT_0 {
-            tab = Some(idx);
+    let mut show = SHOW_SIGNALED.swap(false, Ordering::SeqCst);
+    let raw_tab = TAB_SIGNALED.swap(-1, Ordering::SeqCst);
+    let mut tab = if raw_tab >= 0 { Some(raw_tab as usize) } else { None };
+
+    if let Some(&(_, show_evt, tab_evts)) = INSTANCE_HANDLES.get() {
+        for (idx, &ev) in tab_evts.iter().enumerate() {
+            if ev != 0 && unsafe { WaitForSingleObject(ev as HANDLE, 0) } == WAIT_OBJECT_0 {
+                tab = Some(idx);
+            }
+        }
+        if show_evt != 0 && unsafe { WaitForSingleObject(show_evt as HANDLE, 0) } == WAIT_OBJECT_0 {
+            show = true;
         }
     }
-    let show = show_evt != 0 && unsafe { WaitForSingleObject(show_evt as HANDLE, 0) } == WAIT_OBJECT_0;
     (show, tab)
 }
 

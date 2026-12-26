@@ -8,6 +8,7 @@ pub mod settings;
 pub mod synth;
 pub mod theme;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use crate::helper::HelperHandle;
 use crate::i18n::{error_text, set_language, tr};
 use crate::model::{toggle_all_on_payload, Config, MainTab, Snapshot};
 use crate::tray::{AppTray, TrayAction, TrayVisualState};
-use crate::tray_autostart::{is_autostart_enabled, poll_show_requested};
+use crate::tray_autostart::{is_autostart_enabled, poll_show_requested, start_instance_wakeup_thread};
 
 use ask_ai::{render_ask_ai_bar, AskAiState};
 use help::render_help_panel;
@@ -46,6 +47,8 @@ pub struct LightsApp {
     window_visible: bool,
     hide_pending_frames: u8,
     allow_close: bool,
+    quit_flag: Arc<AtomicBool>,
+    exclude_bg: Arc<Mutex<std::collections::HashSet<String>>>,
     lights_state: LightsTabState,
     map_state: MapTabState,
     schedules_state: SchedulesTabState,
@@ -68,6 +71,53 @@ impl LightsApp {
         set_language(&config.language);
         apply_visuals(&cc.egui_ctx, &config.skin, &config.font_scale);
         enable_dark_titlebar(cc);
+
+        let quit_flag = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let hwnd: isize = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle()
+                .ok()
+                .and_then(|h| match h.as_raw() {
+                    RawWindowHandle::Win32(w) => Some(w.hwnd.get() as isize),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        #[cfg(not(windows))]
+        let hwnd: isize = 0;
+
+        let exclude_bg = Arc::new(Mutex::new(config.exclude_all_on.clone()));
+        let helper_bg = if demo_mode {
+            None
+        } else {
+            helper.as_ref().map(|h| h.background_sender())
+        };
+        let exclude_bg_ref = Arc::clone(&exclude_bg);
+        let bg_dispatch: Arc<dyn Fn(TrayAction) + Send + Sync> = Arc::new(move |act| {
+            let Some(ref send) = helper_bg else {
+                return;
+            };
+            match act {
+                TrayAction::AllOn => {
+                    let ex = exclude_bg_ref.lock().map(|g| g.clone()).unwrap_or_default();
+                    send(toggle_all_on_payload(&ex));
+                }
+                TrayAction::AllOff => send(json!({"cmd": "all_off"})),
+                TrayAction::Refresh => send(json!({"cmd": "refresh"})),
+                _ => {}
+            }
+        });
+        AppTray::register_window(
+            hwnd,
+            cc.egui_ctx.clone(),
+            Arc::clone(&quit_flag),
+            bg_dispatch,
+            config.confirm_all_on,
+        );
+        if !demo_mode {
+            start_instance_wakeup_thread(hwnd, cc.egui_ctx.clone());
+        }
 
         let autostart_in_tray = is_autostart_enabled(RUN_VALUE);
         if autostart_in_tray && !config.permanent_tray {
@@ -106,6 +156,8 @@ impl LightsApp {
             window_visible,
             hide_pending_frames: if window_visible { 0 } else { 2 },
             allow_close: false,
+            quit_flag,
+            exclude_bg,
             lights_state: LightsTabState::default(),
             map_state: MapTabState::default(),
             schedules_state: SchedulesTabState::default(),
@@ -144,6 +196,9 @@ impl LightsApp {
         let actions = self.tray.as_ref().map(|t| t.poll_actions()).unwrap_or_default();
         for act in actions {
             match act {
+                TrayAction::OpenWindow => {
+                    self.show_window(ctx);
+                }
                 TrayAction::ToggleWindow => {
                     if self.window_visible {
                         self.hide_to_tray(ctx);
@@ -203,10 +258,12 @@ fn send_cmd_opt(helper: &Option<HelperHandle>, demo_mode: bool, cmd: Value) {
 
 impl eframe::App for LightsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.hide_pending_frames > 0 {
-            self.hide_pending_frames -= 1;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
+        let snap = if self.demo_mode {
+            self.demo_snap.clone()
+        } else {
+            self.shared.lock().map(|g| g.clone()).unwrap_or_default()
+        };
+        let rt_err = self.runtime_error.lock().ok().and_then(|g| g.clone());
 
         let (show_req, tab_idx) = poll_show_requested();
         if let Some(idx) = tab_idx {
@@ -223,18 +280,17 @@ impl eframe::App for LightsApp {
             self.show_window(ctx);
         }
 
-        let snap = if self.demo_mode {
-            self.demo_snap.clone()
-        } else {
-            self.shared.lock().map(|g| g.clone()).unwrap_or_default()
-        };
-        let rt_err = self.runtime_error.lock().ok().and_then(|g| g.clone());
-
         self.handle_tray(ctx, &snap);
 
+        if self.hide_pending_frames > 0 && !self.window_visible {
+            self.hide_pending_frames -= 1;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
+            let force_quit = self.allow_close || self.quit_flag.load(Ordering::SeqCst);
             let keep_hidden = self.config.permanent_tray && self.tray.is_some();
-            if !self.allow_close && keep_hidden {
+            if !force_quit && keep_hidden {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide_to_tray(ctx);
             }
@@ -476,6 +532,11 @@ impl eframe::App for LightsApp {
                     MainTab::Synth => render_synth_tab(ui, &pal, &snap, &cmd_fn),
                 }
             });
+
+        AppTray::set_confirm_all_on(self.config.confirm_all_on);
+        if let Ok(mut ex) = self.exclude_bg.lock() {
+            *ex = self.config.exclude_all_on.clone();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

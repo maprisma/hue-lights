@@ -26,6 +26,13 @@ impl HelperHandle {
         let _ = self.tx.send(HelperMsg::Send(cmd));
     }
 
+    pub fn background_sender(&self) -> Box<dyn Fn(Value) + Send + Sync> {
+        let tx = self.tx.clone();
+        Box::new(move |cmd| {
+            let _ = tx.send(HelperMsg::Send(cmd));
+        })
+    }
+
     pub fn shutdown(mut self) {
         let _ = self.tx.send(HelperMsg::Shutdown);
         if let Some(h) = self.worker.take() {
