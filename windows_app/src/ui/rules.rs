@@ -146,7 +146,11 @@ fn render_rule_creator(
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Trigger:"));
                 egui::ComboBox::from_id_salt("rule_trig").selected_text(&state.trigger_id).show_ui(ui, |ui| {
+                    let mut seen_trig = std::collections::HashSet::new();
                     for l in snap.rooms.iter().flat_map(|r| r.lights.iter()) {
+                        if !seen_trig.insert(l.id.as_str()) {
+                            continue;
+                        }
                         if ui.selectable_label(state.trigger_id == l.id, &l.name).clicked() {
                             state.trigger_kind = "light".into();
                             state.trigger_id = l.id.clone();
@@ -167,7 +171,11 @@ fn render_rule_creator(
                 }
                 ui.label(tr("Target Light:"));
                 egui::ComboBox::from_id_salt("rule_targ").selected_text(&state.target_id).show_ui(ui, |ui| {
+                    let mut seen_targ = std::collections::HashSet::new();
                     for l in snap.rooms.iter().flat_map(|r| r.lights.iter()) {
+                        if !seen_targ.insert(l.id.as_str()) {
+                            continue;
+                        }
                         if ui.selectable_label(state.target_id == l.id, &l.name).clicked() {
                             state.target_id = l.id.clone();
                         }

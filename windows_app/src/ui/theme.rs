@@ -193,6 +193,43 @@ pub fn draw_lamp_glyph(
     }
 }
 
+/// Vector favorite star button (filled accent when `active`, hollow outline otherwise).
+pub fn star_button(ui: &mut egui::Ui, pal: &SkinPalette, active: bool, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if resp.hovered() { pal.surface } else { Color32::TRANSPARENT };
+        ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+        let c = rect.center();
+        let outer = 6.8_f32;
+        let inner = 3.0_f32;
+        let mut pts = Vec::with_capacity(10);
+        for i in 0..10 {
+            let r = if i % 2 == 0 { outer } else { inner };
+            let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+            pts.push(egui::Pos2::new(c.x + r * ang.cos(), c.y + r * ang.sin()));
+        }
+        if active {
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(c, pal.accent);
+            for &pt in &pts {
+                mesh.colored_vertex(pt, pal.accent);
+            }
+            for i in 0..10 {
+                mesh.add_triangle(0, (i + 1) as u32, (((i + 1) % 10) + 1) as u32);
+            }
+            ui.painter().add(egui::Shape::mesh(mesh));
+            ui.painter().add(egui::Shape::closed_line(pts, Stroke::new(1.0_f32, pal.accent)));
+        } else {
+            ui.painter().add(egui::Shape::closed_line(pts, Stroke::new(1.3_f32, pal.text_dim)));
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.3_f32, pal.accent));
+        }
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.to_string()));
+    resp.on_hover_text(label)
+}
+
 /// Optional native Win32 file picker filtered for PNG / JPEG / WEBP images.
 #[cfg(windows)]
 pub fn pick_floorplan_image_dialog() -> Option<String> {

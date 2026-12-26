@@ -264,7 +264,16 @@ impl eframe::App for LightsApp {
             .show(ctx, |ui| {
                 // Header strip
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("💡 Maprisma Lights").strong().size(16.0).color(pal.text_pri));
+                    let (bulb_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                    crate::ui::theme::draw_lamp_glyph(
+                        ui.painter(),
+                        bulb_rect.center(),
+                        7.5,
+                        "bulb",
+                        pal.accent,
+                        snap.on_count > 0,
+                    );
+                    ui.label(RichText::new("Maprisma Lights").strong().size(16.0).color(pal.text_pri));
                     if snap.light_count > 0 {
                         ui.label(
                             RichText::new(format!("{}/{} on", snap.on_count, snap.light_count))

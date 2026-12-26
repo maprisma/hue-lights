@@ -84,7 +84,7 @@ pub fn render_lights_tab(
                 .desired_width(170.0)
                 .hint_text(tr("Search rooms, lights, scenes...")),
         );
-        if !state.search.is_empty() && ui.small_button("✕").clicked() {
+        if !state.search.is_empty() && ui.small_button("x").clicked() {
             state.search.clear();
         }
     });
@@ -372,15 +372,16 @@ fn render_room_card(
                         send(json!({"cmd": "group", "id": room.grouped_light, "on": !is_on}));
                     }
 
-                    let star = if config.is_favorite("room", &room.id) { "★" } else { "☆" };
-                    if ui.small_button(star).clicked() {
+                    let is_fav = config.is_favorite("room", &room.id);
+                    let fav_lbl = if is_fav { tr("Remove from favorites") } else { tr("Add to favorites") };
+                    if crate::ui::theme::star_button(ui, pal, is_fav, &fav_lbl).clicked() {
                         config.toggle_favorite("room", &room.id);
                         let _ = config.save();
                     }
 
                     let excl = config.exclude_all_on.contains(&room.id);
                     let excl_btn = ui
-                        .small_button(if excl { "Skip All-On" } else { "All-On ✓" })
+                        .small_button(if excl { tr("Skip All-On") } else { tr("All-On") })
                         .on_hover_text(tr("Include or exclude this room from All On"));
                     if excl_btn.clicked() {
                         if excl {
@@ -391,7 +392,7 @@ fn render_room_card(
                         let _ = config.save();
                     }
 
-                    let arrow = if expanded { "▾" } else { "▸" };
+                    let arrow = if expanded { "v" } else { ">" };
                     if ui.small_button(arrow).clicked() {
                         if expanded {
                             state.expanded_rooms.remove(&room.id);
@@ -429,11 +430,12 @@ fn render_room_card(
                             .and_then(|h| parse_hex_color(h))
                             .unwrap_or(pal.accent);
                         let btn = egui::Button::new(
-                            RichText::new(format!("● {}", sc.name))
+                            RichText::new(&sc.name)
                                 .size(11.5)
                                 .color(if sc.active { Color32::BLACK } else { pal.text_pri }),
                         )
                         .fill(if sc.active { dot_col } else { pal.surface })
+                        .stroke(Stroke::new(1.0_f32, dot_col.linear_multiply(0.75)))
                         .rounding(Rounding::same(11.0));
                         if ui.add(btn).clicked() {
                             send(json!({"cmd": "scene", "id": sc.id}));
@@ -540,12 +542,13 @@ fn render_light_row(
                     if ui.add(btn).clicked() {
                         send(json!({"cmd": "light", "id": light.id, "on": !light.on}));
                     }
-                    let star = if config.is_favorite("light", &light.id) { "★" } else { "☆" };
-                    if ui.small_button(star).clicked() {
+                    let is_fav = config.is_favorite("light", &light.id);
+                    let fav_lbl = if is_fav { tr("Remove from favorites") } else { tr("Add to favorites") };
+                    if crate::ui::theme::star_button(ui, pal, is_fav, &fav_lbl).clicked() {
                         config.toggle_favorite("light", &light.id);
                         let _ = config.save();
                     }
-                    if ui.small_button(if expanded { "▾" } else { "▸" }).clicked() {
+                    if ui.small_button(if expanded { "v" } else { ">" }).clicked() {
                         if expanded {
                             state.expanded_lights.remove(&light.id);
                         } else {

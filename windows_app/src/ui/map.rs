@@ -277,16 +277,36 @@ fn render_map_sidebar(
         .show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("map_sidebar").show(ui, |ui| {
                 ui.label(RichText::new(tr("Lamps")).strong().color(pal.text_pri));
+                let mut seen_lamps = std::collections::HashSet::new();
                 for r in &snap.rooms {
                     for l in &r.lights {
+                        if !seen_lamps.insert(l.id.as_str()) {
+                            continue;
+                        }
                         let placed = fp.lamps.contains_key(&l.id);
                         ui.horizontal(|ui| {
-                            let tag = if placed { "●" } else { "○" };
-                            ui.label(RichText::new(format!("{tag} {}", l.name)).size(11.5).color(if l.on {
+                            let col = if l.on {
                                 parse_hex_color(&l.color).unwrap_or(pal.accent)
                             } else {
                                 pal.text_dim
-                            }));
+                            };
+                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            if placed {
+                                ui.painter().circle_filled(dr.center(), 3.5, col);
+                            } else {
+                                ui.painter().circle_stroke(dr.center(), 3.5, Stroke::new(1.0_f32, col));
+                            }
+                            let status_lbl = if placed { tr("Placed") } else { tr("Not placed") };
+                            let a11y_text = format!("{}: {}", l.name, status_lbl);
+                            ui.label(RichText::new(&l.name).size(11.5).color(col))
+                                .on_hover_text(&status_lbl)
+                                .widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Label,
+                                        true,
+                                        a11y_text.clone(),
+                                    )
+                                });
                             if !placed && ui.small_button("+").clicked() {
                                 fp.lamps.insert(
                                     l.id.clone(),

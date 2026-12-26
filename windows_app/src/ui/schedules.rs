@@ -246,12 +246,16 @@ fn render_schedule_editor(
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Target:"));
                 egui::ComboBox::from_id_salt("sched_target").selected_text(&state.target_id).show_ui(ui, |ui| {
+                    let mut seen_sched_lights = std::collections::HashSet::new();
                     for r in &snap.rooms {
                         if ui.selectable_label(state.target_id == r.id, format!("{} [{}]", r.name, r.kind)).clicked() {
                             state.target_kind = r.kind.clone();
                             state.target_id = r.id.clone();
                         }
                         for l in &r.lights {
+                            if !seen_sched_lights.insert(l.id.as_str()) {
+                                continue;
+                            }
                             if ui.selectable_label(state.target_id == l.id, format!("  • {}", l.name)).clicked() {
                                 state.target_kind = "light".into();
                                 state.target_id = l.id.clone();
