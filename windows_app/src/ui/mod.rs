@@ -47,6 +47,7 @@ pub struct LightsApp {
     window_visible: bool,
     hide_pending_frames: u8,
     allow_close: bool,
+    updater: maprisma_windows_update::Updater,
     quit_flag: Arc<AtomicBool>,
     exclude_bg: Arc<Mutex<std::collections::HashSet<String>>>,
     lights_state: LightsTabState,
@@ -156,6 +157,10 @@ impl LightsApp {
             window_visible,
             hide_pending_frames: if window_visible { 0 } else { 2 },
             allow_close: false,
+            updater: maprisma_windows_update::Updater::new(
+                maprisma_windows_update::App::Lights,
+                env!("CARGO_PKG_VERSION"),
+            ),
             quit_flag,
             exclude_bg,
             lights_state: LightsTabState::default(),
@@ -438,6 +443,13 @@ impl eframe::App for LightsApp {
 
                 ui.add_space(8.0);
 
+                let language = crate::i18n::active_code();
+                if self.updater.show(ui, self.show_settings, language) {
+                    self.allow_close = true;
+                    self.quit_flag.store(true, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
                 if self.config.ask_ai && !self.show_settings && !self.show_help {
                     let helper = &self.helper;
                     let demo = self.demo_mode;

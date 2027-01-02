@@ -1,4 +1,5 @@
 use egui::{Color32, FontId, Rounding, Stroke, TextStyle, Visuals};
+#[cfg(windows)]
 use raw_window_handle::HasWindowHandle;
 
 #[derive(Clone, Copy, Debug)]
