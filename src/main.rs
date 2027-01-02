@@ -170,6 +170,10 @@ fn toggle_window() {
 }
 
 fn main() -> cosmic::iced::Result {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--mcp") {
         if let Some(script) = maprisma_hue_lights::mcp_script_path() {
             let status = std::process::Command::new("python3")
@@ -6087,7 +6091,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for HueLights<WINDOW_MODE> {
                     }
                     update_ui::UpdateMsg::UpdateViaSettings => {
                         self.updater.menu_open = false;
-                        if let Err(err) = update::launch_settings_update(uapp.id) {
+                        if let Err(err) = update::launch_settings_update_for(uapp, &self.updater.status) {
                             self.updater.progress = Some(update::Progress::Failed(err.to_string()));
                         }
                     }
